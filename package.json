@@ -1,0 +1,28 @@
+{
+  "name": "agent-policy-demo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reference demo of the Agent Policy draft standard",
+  "type": "module",
+  "scripts": {
+    "demo": "node --experimental-transform-types --disable-warning=ExperimentalWarning src/demo.ts",
+    "test": "node --experimental-transform-types --disable-warning=ExperimentalWarning --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "express": "^5.3.0",
+    "jose": "^6.3.1",
+    "web-bot-auth": "^0.3.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  },
+  "engines": {
+    "node": ">=22.7"
+  }
+}
