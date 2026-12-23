@@ -1,25 +1,32 @@
 // Example Air's MCP server: fake in-memory flights and bookings.
 // Tool names match the `actions` keys in agent-policy.json and resource templates match `resources`
 // (SPEC.md §2). The MCP server knows nothing about policy: the gateway in front of it enforces the rules
-// and passes the verified person/agent in `authInfo`.
+// and passes the verified person/agent (and membership, SPEC §10) in `authInfo`.
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { Membership } from "./auth-server.ts";
 
 export interface Flight {
   id: string;
   from: string;
   to: string;
   date: string;
+  departs: string;
   cabin: string;
   price: number; // USD
 }
 
 export const FLIGHTS: Flight[] = [
-  { id: "EA100", from: "SFO", to: "JFK", date: "2027-01-15", cabin: "economy", price: 420 },
-  { id: "EA200", from: "SFO", to: "LHR", date: "2027-01-15", cabin: "economy", price: 1250 },
-  { id: "EA300", from: "SFO", to: "LHR", date: "2027-01-15", cabin: "first", price: 3400 },
-  { id: "EA400", from: "SFO", to: "SYD", date: "2027-01-15", cabin: "first", price: 6200 },
+  { id: "EA100", from: "SFO", to: "JFK", date: "2027-01-15", departs: "08:30", cabin: "economy", price: 420 },
+  { id: "EA104", from: "SFO", to: "JFK", date: "2027-01-15", departs: "14:10", cabin: "economy", price: 460 },
+  { id: "EA210", from: "SFO", to: "JFK", date: "2027-01-16", departs: "07:00", cabin: "economy", price: 390 },
+  { id: "EA200", from: "SFO", to: "LHR", date: "2027-01-15", departs: "16:40", cabin: "economy", price: 1250 },
+  { id: "EA300", from: "SFO", to: "LHR", date: "2027-01-15", departs: "16:40", cabin: "first", price: 3400 },
+  { id: "EA400", from: "SFO", to: "SYD", date: "2027-01-15", departs: "22:15", cabin: "first", price: 6200 },
 ];
+
+/** Price of an upgrade to the next cabin (SPEC §10 member-only action). */
+export const UPGRADE_PRICE = 200;
 
 export interface Booking {
   id: string;
@@ -27,11 +34,15 @@ export interface Booking {
   passenger: string; // the person (token `sub`)
   booked_by: string; // the agent (token `act.sub`)
   amount: number;
+  seat: string;
+  cabin: string;
   status: "confirmed" | "cancelled";
 }
 
 export class Store {
   bookings = new Map<string, Booking>();
+  /** Flights the airline has cancelled (SPEC §11 `flight.disruption`). */
+  cancelled = new Set<string>();
   private seq = 1;
   nextId() {
     return `BK${String(this.seq++).padStart(4, "0")}`;
@@ -40,13 +51,69 @@ export class Store {
 
 /**
  * `price: "server-quote"` (SPEC §4.1): the gateway prices a spend action from the site's own data. Only
- * `flight_id` is read; any amount the agent puts in the arguments is ignored.
+ * the ids are read; any amount the agent puts in the arguments is ignored.
  */
 export function quote(action: string, args: Record<string, unknown>): { amount: number; currency: string } | undefined {
-  if (action !== "book_flight") return undefined;
-  const flight = FLIGHTS.find((f) => f.id === args.flight_id);
-  if (!flight) return undefined;
-  return { amount: flight.price, currency: "USD" };
+  if (action === "book_flight") {
+    const flight = FLIGHTS.find((f) => f.id === args.flight_id);
+    return flight && { amount: flight.price, currency: "USD" };
+  }
+  if (action === "request_upgrade") return { amount: UPGRADE_PRICE, currency: "USD" };
+  return undefined;
+}
+
+const DATE = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+
+/** What the person's approval card says (SPEC §5.1 `display.summary` and `display.items`). */
+export function describe(store: Store, action: string, args: Record<string, unknown>): { summary: string; items: { label: string; value: string }[] } {
+  const flight = (id: unknown) => FLIGHTS.find((f) => f.id === id);
+  const booking = store.bookings.get(String(args.booking_id ?? args.booking));
+  if (action === "book_flight") {
+    const f = flight(args.flight_id);
+    if (f) {
+      return {
+        summary: `Book flight ${f.id}, ${f.from}→${f.to}, ${DATE(f.date)}`,
+        items: [
+          { label: "Flight", value: f.id },
+          { label: "Departs", value: `${DATE(f.date)} ${f.departs}` },
+          { label: "Cabin", value: f.cabin },
+        ],
+      };
+    }
+  }
+  if (action === "change_seat" && booking) {
+    return {
+      summary: `Change seat on ${booking.id} (${booking.flight_id}) to ${args.seat}`,
+      items: [
+        { label: "Booking", value: booking.id },
+        { label: "Seat", value: `${booking.seat} → ${args.seat}` },
+      ],
+    };
+  }
+  if (action === "rebook" && booking) {
+    const f = flight(args.flight);
+    return {
+      summary: `Rebook ${booking.id} from ${booking.flight_id} to ${args.flight}${f ? `, departs ${DATE(f.date)} ${f.departs}` : ""}`,
+      items: [
+        { label: "Booking", value: booking.id },
+        { label: "Flight", value: `${booking.flight_id} → ${args.flight}` },
+      ],
+    };
+  }
+  const words = `${action.replace(/_/g, " ")} ${Object.values(args).map(String).join(" ")}`.trim();
+  return { summary: words.charAt(0).toUpperCase() + words.slice(1), items: Object.entries(args).map(([label, value]) => ({ label, value: String(value) })) };
+}
+
+/** SPEC §10 "perks as data": what booking direct gets this member. */
+export function perksFor(membership: Membership | undefined): { type: string; detail: string }[] {
+  if (!membership) return [];
+  const perks = [{ type: "miles", detail: `Earns ${membership.program} miles` }];
+  if (membership.tier === "silver" || membership.tier === "gold") perks.push({ type: "free_seat_change", detail: "Seat changes need no approval" });
+  if (membership.tier === "gold") {
+    perks.push({ type: "upgrade_eligible", detail: "Eligible for complimentary upgrades when they clear" });
+    perks.push({ type: "lounge_access", detail: "Lounge access on the day of travel" });
+  }
+  return perks;
 }
 
 /** The site's own conversion rates into USD (SPEC §4.3: conversion is the site's job, at its quoted rate). */
@@ -57,9 +124,23 @@ export function convert(amount: number, from: string, to: string): number | unde
 }
 
 const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
+const fail = (error: string) => ({ ...json({ error }), isError: true });
+
+interface Who {
+  sub?: string;
+  agent?: string;
+  membership?: Membership;
+  /** Set by the gateway when the call accepted an offer whose price differs from the list price (SPEC §11.3). */
+  price?: { amount: number; currency: string };
+}
 
 export function createMcpServer(store: Store, media: { uri: string; index: () => unknown }) {
-  const server = new McpServer({ name: "example-air", version: "0.1.0" });
+  const server = new McpServer({ name: "example-air", version: "0.4.0" });
+  const who = (extra: { authInfo?: { extra?: Record<string, unknown> } }) => (extra.authInfo?.extra ?? {}) as Who;
+  const mine = (id: string, w: Who) => {
+    const b = store.bookings.get(id);
+    return b && b.passenger === w.sub && b.status === "confirmed" ? b : undefined;
+  };
 
   server.registerTool(
     "search_flights",
@@ -69,7 +150,7 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
       annotations: { readOnlyHint: true },
     },
     async ({ from, to, date }) =>
-      json(FLIGHTS.filter((f) => f.from === from && f.to === to && (!date || f.date === date))),
+      json(FLIGHTS.filter((f) => f.from === from && f.to === to && (!date || f.date === date) && !store.cancelled.has(f.id))),
   );
 
   server.registerTool(
@@ -81,18 +162,72 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
     },
     async ({ flight_id }, extra) => {
       const flight = FLIGHTS.find((f) => f.id === flight_id);
-      if (!flight) return { ...json({ error: "unknown flight" }), isError: true };
-      const who = extra.authInfo?.extra as { sub: string; agent: string };
+      if (!flight || store.cancelled.has(flight_id)) return fail("unknown flight");
+      const w = who(extra);
       const booking: Booking = {
         id: store.nextId(),
         flight_id,
-        passenger: who.sub,
-        booked_by: who.agent,
+        passenger: w.sub!,
+        booked_by: w.agent!,
         amount: flight.price,
+        seat: "14C",
+        cabin: flight.cabin,
         status: "confirmed",
       };
       store.bookings.set(booking.id, booking);
-      return json(booking);
+      return json({ ...booking, perks: perksFor(w.membership) });
+    },
+  );
+
+  server.registerTool(
+    "change_seat",
+    {
+      description: "Move the signed-in person to another seat on one of their bookings.",
+      inputSchema: { booking_id: z.string(), seat: z.string() },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ booking_id, seat }, extra) => {
+      const b = mine(booking_id, who(extra));
+      if (!b) return fail("no such booking");
+      b.seat = seat;
+      return json(b);
+    },
+  );
+
+  server.registerTool(
+    "request_upgrade",
+    {
+      description: `Members only: upgrade one of the signed-in person's bookings to the next cabin (${UPGRADE_PRICE} USD unless offered for less).`,
+      inputSchema: { booking_id: z.string() },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ booking_id }, extra) => {
+      const w = who(extra);
+      const b = mine(booking_id, w);
+      if (!b) return fail("no such booking");
+      const price = w.price ?? { amount: UPGRADE_PRICE, currency: "USD" };
+      b.cabin = b.cabin === "economy" ? "premium" : "first";
+      b.amount += price.amount;
+      return json({ ...b, charged: price, perks: perksFor(w.membership) });
+    },
+  );
+
+  server.registerTool(
+    "rebook",
+    {
+      description: "Move one of the signed-in person's bookings to another flight on the same route.",
+      inputSchema: { booking: z.string(), flight: z.string() },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ booking, flight }, extra) => {
+      const b = mine(booking, who(extra));
+      const from = b && FLIGHTS.find((f) => f.id === b.flight_id);
+      const to = FLIGHTS.find((f) => f.id === flight);
+      if (!b || !from) return fail("no such booking");
+      if (!to || store.cancelled.has(flight) || to.from !== from.from || to.to !== from.to) return fail("not a flight on the same route");
+      const previous = b.flight_id;
+      b.flight_id = flight;
+      return json({ ...b, previous_flight: previous });
     },
   );
 
@@ -104,11 +239,10 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     async ({ booking_id }, extra) => {
-      const who = extra.authInfo?.extra as { sub: string };
-      const booking = store.bookings.get(booking_id);
-      if (!booking || booking.passenger !== who.sub) return { ...json({ error: "no such booking" }), isError: true };
-      booking.status = "cancelled";
-      return json(booking);
+      const b = mine(booking_id, who(extra));
+      if (!b) return fail("no such booking");
+      b.status = "cancelled";
+      return json(b);
     },
   );
 
@@ -126,9 +260,9 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
     new ResourceTemplate("bookings://{id}", { list: undefined }),
     { mimeType: "application/json", description: "One of the signed-in person's bookings" },
     async (uri, { id }, extra) => {
-      const who = extra.authInfo?.extra as { sub?: string } | undefined;
+      const w = who(extra);
       const booking = store.bookings.get(String(id));
-      if (!booking || booking.passenger !== who?.sub) throw new Error("no such booking");
+      if (!booking || booking.passenger !== w.sub) throw new Error("no such booking");
       return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify(booking) }] };
     },
   );

@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Policy v3: the flow</title>
+<style>
+  body{margin:0 auto;max-width:960px;padding:16px;background:var(--background,#fff);color:var(--foreground,#171717);font-family:var(--font-sans,system-ui,sans-serif)}
+  svg{width:100%;height:auto;display:block}
+  .head{fill:var(--card,#fafafa);stroke:var(--border,#d4d4d4);stroke-width:1.5}
+  .new{fill:var(--card,#fafafa);stroke:var(--chart-1,#2563eb);stroke-width:2.5}
+  .reuse{fill:var(--card,#fafafa);stroke:var(--border,#d4d4d4);stroke-width:1.5;stroke-dasharray:5 4}
+  .ht{fill:var(--foreground,#171717);font-size:14px;font-weight:600;text-anchor:middle}
+  .hs{fill:var(--muted-foreground,#666);font-size:11px;text-anchor:middle}
+  .life{stroke:var(--border,#d4d4d4);stroke-width:1.5;stroke-dasharray:3 5}
+  .m{stroke:var(--foreground,#171717);stroke-width:1.6;fill:none;marker-end:url(#h)}
+  .mb{stroke:var(--chart-1,#2563eb);stroke-width:2;fill:none;marker-end:url(#hb)}
+  .mr{stroke:var(--destructive,#dc2626);stroke-width:1.8;fill:none;stroke-dasharray:6 4;marker-end:url(#hr)}
+  .l{fill:var(--foreground,#171717);font-size:12px;text-anchor:middle}
+  .lb{fill:var(--chart-1,#2563eb);font-size:12px;font-weight:600;text-anchor:middle}
+  .lr{fill:var(--destructive,#dc2626);font-size:12px;font-weight:600;text-anchor:middle}
+  .n{fill:var(--chart-1,#2563eb)}
+  .nt{fill:var(--primary-foreground,#fff);font-size:11px;font-weight:700;text-anchor:middle}
+  .chk{fill:var(--muted,#f4f4f5);stroke:var(--chart-1,#2563eb);stroke-width:1.5}
+  .ct{fill:var(--foreground,#171717);font-size:11.5px}
+  .legend{display:flex;gap:22px;flex-wrap:wrap;font-size:12px;color:var(--muted-foreground,#666);margin-top:10px}
+  .legend span{display:inline-flex;align-items:center;gap:8px}
+  .sw{width:22px;height:12px;border-radius:3px;background:var(--card,#fafafa);display:inline-block}
+</style></head><body>
+<h1 style="font-size:20px;margin:4px 0">Agent Policy (agent-policy/0.4): one booking, one cancellation</h1>
+<p style="font-size:13px;color:var(--muted-foreground,#666);margin:0 0 12px">Steps 1–10: a gold member's agent books with the person's approval.
+Steps 11–15: the site reports a cancellation, and the agent rebooks on its own within the person's limits.
+See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README.md">README.md</a>.</p>
+<svg viewBox="0 0 900 960" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="h"  viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="var(--foreground,#171717)"/></marker>
+    <marker id="hb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="var(--chart-1,#2563eb)"/></marker>
+    <marker id="hr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="var(--destructive,#dc2626)"/></marker>
+  </defs>
+
+  <!-- lane headers: centers 80, 255, 450, 640, 820 -->
+  <rect class="head"  x="10"  y="8" width="140" height="54" rx="10"/>
+  <text class="ht" x="80"  y="31">👤 Person</text><text class="hs" x="80" y="49">who the agent works for</text>
+  <rect class="head"  x="180" y="8" width="150" height="54" rx="10"/>
+  <text class="ht" x="255" y="31">🤖 Agent</text><text class="hs" x="255" y="49">own key · Web Bot Auth</text>
+  <rect class="new"   x="360" y="8" width="180" height="54" rx="10"/>
+  <text class="ht" x="450" y="31">Policy file</text><text class="hs" x="450" y="49">/.well-known/agent-policy.json</text>
+  <rect class="new"   x="565" y="8" width="150" height="54" rx="10"/>
+  <text class="ht" x="640" y="31">Gateway</text><text class="hs" x="640" y="49">the site's checks</text>
+  <rect class="reuse" x="745" y="8" width="145" height="54" rx="10"/>
+  <text class="ht" x="818" y="31">MCP server</text><text class="hs" x="818" y="49">the site's actions</text>
+
+  <!-- website bracket -->
+  <path d="M362,76 L362,70 L888,70 L888,76" fill="none" stroke="var(--muted-foreground,#888)" stroke-width="1"/>
+  <text class="hs" x="625" y="84">🌐 Example Air website</text>
+
+  <!-- lifelines -->
+  <line class="life" x1="80"  y1="62" x2="80"  y2="945"/>
+  <line class="life" x1="255" y1="62" x2="255" y2="945"/>
+  <line class="life" x1="450" y1="92" x2="450" y2="945"/>
+  <line class="life" x1="640" y1="92" x2="640" y2="945"/>
+  <line class="life" x1="818" y1="92" x2="818" y2="945"/>
+
+  <!-- 1 grant token -->
+  <circle class="n" cx="22" cy="112" r="10"/><text class="nt" x="22" y="116">1</text>
+  <line class="m" x1="80" y1="122" x2="253" y2="122"/>
+  <text class="l" x="167" y="104">signs in, grants token</text>
+  <text class="hs" x="167" y="138">bound to agent's key · gold · $500/day · events</text>
+
+  <!-- 2 read policy -->
+  <circle class="n" cx="22" cy="168" r="10"/><text class="nt" x="22" y="172">2</text>
+  <line class="mb" x1="255" y1="172" x2="448" y2="172"/>
+  <text class="lb" x="352" y="164">reads the policy file</text>
+
+  <!-- 3 signed call -->
+  <circle class="n" cx="22" cy="214" r="10"/><text class="nt" x="22" y="218">3</text>
+  <line class="mb" x1="255" y1="218" x2="638" y2="218"/>
+  <text class="lb" x="447" y="210">one Web Bot Auth signature: book_flight EA100 + token</text>
+
+  <!-- 4 checks box -->
+  <circle class="n" cx="22" cy="262" r="10"/><text class="nt" x="22" y="266">4</text>
+  <rect class="chk" x="560" y="232" width="160" height="84" rx="8"/>
+  <text class="ct" x="572" y="251">✓ signature is agent X</text>
+  <text class="ct" x="572" y="268">✓ token valid, for this site</text>
+  <text class="ct" x="572" y="285">✓ token bound to X's key</text>
+  <text class="ct" x="572" y="302">✓ $420 ≤ $500 limit</text>
+
+  <!-- 5 needs confirmation -->
+  <circle class="n" cx="22" cy="336" r="10"/><text class="nt" x="22" y="340">5</text>
+  <line class="m" x1="638" y1="340" x2="257" y2="340"/>
+  <text class="l" x="447" y="332">refused for now: needs_confirmation</text>
+
+  <!-- 6 ask person -->
+  <circle class="n" cx="22" cy="382" r="10"/><text class="nt" x="22" y="386">6</text>
+  <line class="mb" x1="638" y1="386" x2="82" y2="386"/>
+  <text class="lb" x="360" y="378">"Book EA100 for $420?" (push to the person's phone)</text>
+
+  <!-- 7 approve -->
+  <circle class="n" cx="22" cy="428" r="10"/><text class="nt" x="22" y="432">7</text>
+  <line class="m" x1="80" y1="432" x2="638" y2="432"/>
+  <text class="l" x="360" y="424">approves</text>
+
+  <!-- 8 proof -->
+  <circle class="n" cx="22" cy="474" r="10"/><text class="nt" x="22" y="478">8</text>
+  <line class="mb" x1="638" y1="478" x2="257" y2="478"/>
+  <text class="lb" x="447" y="470">approved + one-time proof (this flight, this price)</text>
+
+  <!-- 9 retry -->
+  <circle class="n" cx="22" cy="520" r="10"/><text class="nt" x="22" y="524">9</text>
+  <line class="m" x1="255" y1="524" x2="638" y2="524"/>
+  <text class="l" x="447" y="516">retries the same call with the proof</text>
+
+  <!-- 10 run -->
+  <circle class="n" cx="22" cy="566" r="10"/><text class="nt" x="22" y="570">10</text>
+  <line class="m" x1="640" y1="570" x2="816" y2="570"/>
+  <text class="l" x="728" y="562">run book_flight</text>
+  <line class="m" x1="816" y1="596" x2="257" y2="596"/>
+  <text class="l" x="536" y="590">✓ booked</text>
+
+  <!-- refusal side note -->
+  <text class="lr" x="720" y="352">✕ $1,250 → over_limit</text>
+  <text class="lr" x="720" y="368">✕ changed flight → confirmation_mismatch</text>
+
+  <!-- later: events and offers (SPEC §11) -->
+  <line x1="40" y1="625" x2="890" y2="625" stroke="var(--muted-foreground,#888)" stroke-width="1" stroke-dasharray="2 4"/>
+  <text class="hs" x="450" y="644">later that day: Example Air cancels EA100</text>
+
+  <!-- 11 event -->
+  <circle class="n" cx="22" cy="676" r="10"/><text class="nt" x="22" y="680">11</text>
+  <line class="mb" x1="638" y1="680" x2="257" y2="680"/>
+  <text class="lb" x="447" y="672">event: EA100 cancelled + 2 rebook offers</text>
+  <text class="hs" x="447" y="696">signed with the site's own key · sent to the agent's inbox · retried until acked</text>
+
+  <!-- 12 agent checks -->
+  <circle class="n" cx="22" cy="740" r="10"/><text class="nt" x="22" y="744">12</text>
+  <rect class="chk" x="160" y="710" width="222" height="84" rx="8"/>
+  <text class="ct" x="172" y="729">✓ signed by Example Air</text>
+  <text class="ct" x="172" y="746">✓ new event_id (not a resend)</text>
+  <text class="ct" x="172" y="763">✓ person chose auto_accept: rebook</text>
+  <text class="ct" x="172" y="780">✓ $0, within the limit</text>
+  <text class="hs" x="540" y="752">the summary text is only shown, never obeyed</text>
+
+  <!-- 13 accept offer -->
+  <circle class="n" cx="22" cy="820" r="10"/><text class="nt" x="22" y="824">13</text>
+  <line class="mb" x1="255" y1="824" x2="638" y2="824"/>
+  <text class="lb" x="447" y="816">rebook EA104 + Agent-Policy-Offer (signed)</text>
+  <text class="lr" x="720" y="842">✕ reused or changed offer → offer_invalid</text>
+
+  <!-- 14 run -->
+  <circle class="n" cx="22" cy="870" r="10"/><text class="nt" x="22" y="874">14</text>
+  <line class="m" x1="640" y1="874" x2="816" y2="874"/>
+  <text class="l" x="728" y="866">run rebook (the offer is the site's yes)</text>
+  <line class="m" x1="816" y1="896" x2="257" y2="896"/>
+  <text class="l" x="536" y="890">✓ moved to EA104</text>
+
+  <!-- 15 tell person -->
+  <circle class="n" cx="22" cy="926" r="10"/><text class="nt" x="22" y="930">15</text>
+  <line class="m" x1="255" y1="930" x2="82" y2="930"/>
+  <text class="l" x="167" y="922">"moved you to EA104, 14:10"</text>
+</svg>
+<div class="legend">
+  <span><i class="sw" style="border:2.5px solid var(--chart-1,#2563eb)"></i>what we're building</span>
+  <span><i class="sw" style="border:1.5px dashed var(--border,#bbb)"></i>existing standard we reuse</span>
+  <span style="color:var(--chart-1,#2563eb)">blue arrows = new in our spec</span>
+</div>
+</body></html>

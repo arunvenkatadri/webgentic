@@ -1,18 +1,25 @@
-// Starts the three parties on localhost (random ports): the fake authorization server, the agent
-// operator's key directory, and the Example Air site. Used by the demo and the tests.
+// Starts the parties on localhost (random ports): the person's own authorization server ("Acme ID"),
+// the agent operator (key directory + event inbox), and the Example Air site, which also runs Example
+// Air's loyalty sign-in on its own origin. Used by the demo and the tests.
+import express from "express";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { JWK } from "jose";
 import { createAuthServer, type AuthServerOptions } from "./auth-server.ts";
-import { createOperatorApp } from "./operator.ts";
+import { createOperatorApp, type InboxHandler } from "./operator.ts";
 import { createSite, type SiteOptions } from "./site.ts";
 
 /**
  * The agent operator's identity. Web Bot Auth requires `Signature-Agent` to be https, so the operator
- * is named by this https origin; the site's directory fetcher maps it to the local operator server
- * (the demo's only stand-in for DNS + TLS).
+ * is named by this https origin; the site's fetcher maps it to the local operator server
+ * (the demo's only stand-in for DNS + TLS, SPEC §9).
  */
 export const OPERATOR_ORIGIN = "https://agents.example-operator.test";
+
+/** Example Air Miles accounts (SPEC §10). */
+export const MEMBERS: Record<string, string> = { "user:alice": "gold", "user:sam": "silver", "user:bea": "blue" };
+/** Acme ID is not Example Air: whatever `membership` it claims must be ignored (SPEC §10). */
+export const ACME_CLAIMS: Record<string, string> = { "user:mallory": "gold" };
 
 async function listen(): Promise<{ server: Server; url: string }> {
   const server = createServer();
@@ -20,38 +27,47 @@ async function listen(): Promise<{ server: Server; url: string }> {
   return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
-export async function startStack(opts: Partial<Pick<AuthServerOptions, "consent" | "approve">> & Pick<SiteOptions, "unsigned"> = {}) {
+export interface StackOptions extends Partial<Pick<AuthServerOptions, "consent" | "approve">>, Pick<SiteOptions, "unsigned" | "retryBaseMs" | "onDeliveryAttempt"> {}
+
+export async function startStack(opts: StackOptions = {}) {
   const as = await listen();
   const operator = await listen();
   const site = await listen();
 
+  const approve = opts.approve ?? (async () => true);
+  const consent = opts.consent ?? true;
+  const acme = express().use(await createAuthServer({ issuer: as.url, name: "Acme ID", consent, approve, members: ACME_CLAIMS, program: "Example Air Miles" }));
+  const memberAuth = await createAuthServer({ issuer: site.url, name: "Example Air", consent, approve, members: MEMBERS, program: "Example Air Miles" });
+
   const operatorKeys: JWK[] = [];
-  const authApp = await createAuthServer({
-    issuer: as.url,
-    consent: opts.consent ?? true,
-    approve: opts.approve ?? (async () => true),
-  });
-  const s = createSite({
+  const inboxes = new Map<string, InboxHandler>(); // grant_id -> agent instance
+  const op = createOperatorApp(OPERATOR_ORIGIN, () => operatorKeys, (g) => inboxes.get(g));
+  const netFetch: typeof fetch = (input, init) => fetch(String(input instanceof Request ? input.url : input).replace(OPERATOR_ORIGIN, operator.url), init);
+
+  const s = await createSite({
     origin: site.url,
-    authServer: as.url,
+    externalIssuers: [as.url],
+    memberAuth,
     unsigned: opts.unsigned,
-    fetchDirectory: async (url) => {
-      const res = await fetch(url.replace(OPERATOR_ORIGIN, operator.url));
-      if (!res.ok) throw new Error(`key directory ${url} returned ${res.status}`);
-      return (await res.json()) as { keys: JWK[] };
-    },
+    netFetch,
+    retryBaseMs: opts.retryBaseMs ?? 20,
+    onDeliveryAttempt: opts.onDeliveryAttempt,
   });
 
-  as.server.on("request", authApp);
-  operator.server.on("request", createOperatorApp(() => operatorKeys));
+  as.server.on("request", acme);
+  operator.server.on("request", op.app);
   site.server.on("request", s.app);
 
   return {
+    /** Acme ID, the person's own AS. */
     authUrl: as.url,
+    /** Example Air's loyalty sign-in (= `members.issuer`). */
+    memberAuthUrl: site.url,
     operatorUrl: OPERATOR_ORIGIN,
     operatorLocalUrl: operator.url,
     siteUrl: site.url,
     site: s,
+    operator: op.controls,
     /** Publish an agent's public key in the operator's directory. */
     publishKey: (jwk: JWK) => operatorKeys.push(jwk),
     /** Key compromise (SPEC §7): the operator removes the key from its directory. */
@@ -59,6 +75,8 @@ export async function startStack(opts: Partial<Pick<AuthServerOptions, "consent"
       const i = operatorKeys.findIndex((k) => k.kid === kid);
       if (i >= 0) operatorKeys.splice(i, 1);
     },
+    /** Route events for a grant to an agent instance. */
+    registerInbox: (grantId: string, h: InboxHandler) => inboxes.set(grantId, h),
     async close() {
       for (const srv of [as.server, operator.server, site.server]) {
         srv.closeAllConnections();
