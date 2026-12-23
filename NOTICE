@@ -1,0 +1,12 @@
+Agent Policy reference demo
+Copyright 2026 The webgentic contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+SPEC.md is a draft proposal (agent-policy/0.3). It is published here so that people can review it
+and implement it; it is not a finished standard.
+
+The illustrations in public/img/ were drawn for this demo by an AI coding agent. They are released
+under the same license.
+
+Third-party packages installed by npm keep their own licenses and are not part of this distribution.

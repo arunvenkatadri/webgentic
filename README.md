@@ -1,12 +1,24 @@
-# Agent Policy: reference demo
+# Agent Policy: draft spec and reference demo
 
-A small, runnable demo of the **Agent Policy** draft ([SPEC.md](SPEC.md), `agent-policy/0.3`): one file at
-`/.well-known/agent-policy.json` tells an agent what a site can do, how to prove who it is and who it works
-for, and what it may do. The demo has a fake airline ("Example Air") with an MCP server, a gateway that
-enforces the policy, a fake authorization server, and an agent that walks through every rule.
+[![CI](https://github.com/arunvenkatadri/webgentic/actions/workflows/ci.yml/badge.svg)](https://github.com/arunvenkatadri/webgentic/actions/workflows/ci.yml)
 
-This is a demo for a standards proposal, not a product: everything is in memory, on localhost, with
-throwaway keys. No real network services, payments or secrets.
+**Agent Policy** is a proposed way for a website to tell AI agents, in one file, what they may do there,
+how an agent proves who it is and which person it works for, and when the person has to say yes
+themselves. It builds on MCP, Web Bot Auth (RFC 9421), OAuth and AP2 rather than replacing them.
+
+> **Status: draft.** [SPEC.md](SPEC.md) (`agent-policy/0.3`) is a proposal under discussion, not a
+> standard, and it will change. The code here is a demo for reviewing the proposal; it is not for
+> production use (see [SECURITY.md](SECURITY.md)).
+
+This repository holds the draft and a small runnable demo of it. The demo has a fake airline
+("Example Air") with an MCP server, a gateway in front of it that enforces
+`/.well-known/agent-policy.json`, a fake authorization server, and an agent that walks through every rule:
+signed requests, a person's key-bound token, spending limits, confirmation, refusals and revocation.
+Everything runs in memory on localhost with throwaway keys. There are no real network services, payments
+or secrets.
+
+Feedback on the spec is the point: see [CONTRIBUTING.md](CONTRIBUTING.md), and the
+[spec feedback](#spec-feedback-from-building-v2-agent-policy03) that building the demo produced.
 
 ## Run it
 
@@ -252,3 +264,7 @@ All 11 v1 findings are fixed in the text; these came up implementing the fixes. 
 AP2 mandates, MCP CIMD agents, C2PA manifests, token status lists (introspection only), a real
 login/consent UI, real CIBA (client authentication, token-endpoint polling), signed key-directory
 responses, the `terms` document beyond a stub, persistence.
+
+## License
+
+[Apache License 2.0](LICENSE). See [NOTICE](NOTICE).
