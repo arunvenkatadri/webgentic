@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import type { JWK } from "jose";
 import { createAuthServer, type AuthServerOptions } from "./auth-server.ts";
 import { createOperatorApp } from "./operator.ts";
-import { createSite } from "./site.ts";
+import { createSite, type SiteOptions } from "./site.ts";
 
 /**
  * The agent operator's identity. Web Bot Auth requires `Signature-Agent` to be https, so the operator
@@ -20,7 +20,7 @@ async function listen(): Promise<{ server: Server; url: string }> {
   return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
-export async function startStack(opts: Partial<Pick<AuthServerOptions, "consent" | "approve">> = {}) {
+export async function startStack(opts: Partial<Pick<AuthServerOptions, "consent" | "approve">> & Pick<SiteOptions, "unsigned"> = {}) {
   const as = await listen();
   const operator = await listen();
   const site = await listen();
@@ -34,6 +34,7 @@ export async function startStack(opts: Partial<Pick<AuthServerOptions, "consent"
   const s = createSite({
     origin: site.url,
     authServer: as.url,
+    unsigned: opts.unsigned,
     fetchDirectory: async (url) => {
       const res = await fetch(url.replace(OPERATOR_ORIGIN, operator.url));
       if (!res.ok) throw new Error(`key directory ${url} returned ${res.status}`);
@@ -53,6 +54,11 @@ export async function startStack(opts: Partial<Pick<AuthServerOptions, "consent"
     site: s,
     /** Publish an agent's public key in the operator's directory. */
     publishKey: (jwk: JWK) => operatorKeys.push(jwk),
+    /** Key compromise (SPEC §7): the operator removes the key from its directory. */
+    unpublishKey: (kid: string) => {
+      const i = operatorKeys.findIndex((k) => k.kid === kid);
+      if (i >= 0) operatorKeys.splice(i, 1);
+    },
     async close() {
       for (const srv of [as.server, operator.server, site.server]) {
         srv.closeAllConnections();

@@ -25,3 +25,22 @@ export function contentDigest(body: string | Uint8Array): string {
 export function sha256Hex(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
 }
+
+/**
+ * RFC 8785 JSON Canonicalization Scheme, for JSON values (what MCP tool arguments are).
+ * Keys sort by UTF-16 code units (JS's default sort); numbers and strings use ES serialisation, as JCS does.
+ */
+export function canonicalize(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalize).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>).filter(([, v]) => v !== undefined);
+  return `{${entries
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalize(v)}`)
+    .join(",")}}`;
+}
+
+/** SHA-256 of the JCS-canonicalised arguments, base64url (SPEC §5 step 4). */
+export function argsHash(args: unknown): string {
+  return createHash("sha256").update(canonicalize(args ?? {})).digest("base64url");
+}
