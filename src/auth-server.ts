@@ -17,9 +17,16 @@
 import express from "express";
 import { randomUUID, createHash } from "node:crypto";
 import { SignJWT, decodeJwt, exportJWK, generateKeyPair, type JWK } from "jose";
+import type { AutoAcceptConditions } from "./policy.ts";
 
+/**
+ * SPEC §3.3, §11.1, §11.4: one event type the person wants. `inbox` is the private URL the agent made for
+ * this grant at consent time; `auto_accept` names the actions the agent may accept without asking, each
+ * with the conditions the person set.
+ */
 export interface EventSubscription {
-  auto_accept?: string[];
+  inbox: string;
+  auto_accept?: Record<string, AutoAcceptConditions>;
 }
 
 /** RFC 9396 `authorization_details` entry of type `agent-policy` (SPEC §3.3). */
@@ -111,7 +118,8 @@ export async function createAuthServer(opts: AuthServerOptions) {
   const mint = (g: Grant) => {
     const tier = opts.members?.[g.sub];
     const membership: Membership | undefined = tier
-      ? { program: opts.program ?? opts.name, id_hash: createHash("sha256").update(`${opts.issuer} ${g.sub}`).digest("base64url").slice(0, 16), tier }
+      ? // SPEC §10: base64url SHA-256 of issuer + "|" + sub
+        { program: opts.program ?? opts.name, id_hash: createHash("sha256").update(`${opts.issuer}|${g.sub}`).digest("base64url"), tier }
       : undefined;
     return new SignJWT({
       act: { sub: g.agent }, // the agent acting for the person (SPEC §3.1: the operator)
@@ -148,6 +156,15 @@ export async function createAuthServer(opts: AuthServerOptions) {
     if (!user || !resource || !agent?.id || !agent?.jkt || !details?.some((d) => d.type === "agent-policy")) {
       res.status(400).json({ error: "invalid_request" });
       return;
+    }
+    // SPEC §11.1: the agent sends a private inbox URL per grant; the AS keeps it in authorization_details.
+    for (const d of details) {
+      for (const [type, sub] of Object.entries(d.events ?? {})) {
+        if (!/^https:\/\//.test(String(sub?.inbox))) {
+          res.status(400).json({ error: "invalid_authorization_details", error_description: `events.${type} needs an https inbox` });
+          return;
+        }
+      }
     }
     if (!opts.consent) {
       res.status(403).json({ error: "access_denied", error_description: "the person did not consent" });

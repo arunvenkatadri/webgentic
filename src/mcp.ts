@@ -12,21 +12,33 @@ export interface Flight {
   to: string;
   date: string;
   departs: string;
+  /** ISO 8601 with each airport's own offset (SPEC §11.2 offer `facts`). */
+  departs_at: string;
+  arrives_at: string;
   cabin: string;
   price: number; // USD
 }
 
+const f = (id: string, from: string, to: string, date: string, departs: string, arrives_at: string, cabin: string, price: number): Flight => ({
+  id, from, to, date, departs, departs_at: `${date}T${departs}-08:00`, arrives_at, cabin, price,
+});
+
 export const FLIGHTS: Flight[] = [
-  { id: "EA100", from: "SFO", to: "JFK", date: "2027-01-15", departs: "08:30", cabin: "economy", price: 420 },
-  { id: "EA104", from: "SFO", to: "JFK", date: "2027-01-15", departs: "14:10", cabin: "economy", price: 460 },
-  { id: "EA210", from: "SFO", to: "JFK", date: "2027-01-16", departs: "07:00", cabin: "economy", price: 390 },
-  { id: "EA200", from: "SFO", to: "LHR", date: "2027-01-15", departs: "16:40", cabin: "economy", price: 1250 },
-  { id: "EA300", from: "SFO", to: "LHR", date: "2027-01-15", departs: "16:40", cabin: "first", price: 3400 },
-  { id: "EA400", from: "SFO", to: "SYD", date: "2027-01-15", departs: "22:15", cabin: "first", price: 6200 },
+  f("EA100", "SFO", "JFK", "2027-01-15", "08:30", "2027-01-15T16:55-05:00", "economy", 420),
+  f("EA104", "SFO", "JFK", "2027-01-15", "14:10", "2027-01-15T22:40-05:00", "economy", 460),
+  f("EA106", "SFO", "JFK", "2027-01-15", "15:30", "2027-01-15T23:55-05:00", "economy", 480),
+  f("EA120", "SFO", "EWR", "2027-01-15", "16:00", "2027-01-16T00:20-05:00", "economy", 440),
+  f("EA210", "SFO", "JFK", "2027-01-16", "07:00", "2027-01-16T15:25-05:00", "economy", 390),
+  f("EA200", "SFO", "LHR", "2027-01-15", "16:40", "2027-01-16T11:00+00:00", "economy", 1250),
+  f("EA300", "SFO", "LHR", "2027-01-15", "16:40", "2027-01-16T11:00+00:00", "first", 3400),
+  f("EA400", "SFO", "SYD", "2027-01-15", "22:15", "2027-01-17T07:30+11:00", "first", 6200),
 ];
 
 /** Price of an upgrade to the next cabin (SPEC §10 member-only action). */
 export const UPGRADE_PRICE = 200;
+
+/** The next cabin up (what `request_upgrade` moves a booking to). */
+export const nextCabin = (cabin: string) => (cabin === "economy" ? "premium" : "first");
 
 export interface Booking {
   id: string;
@@ -93,10 +105,19 @@ export function describe(store: Store, action: string, args: Record<string, unkn
   if (action === "rebook" && booking) {
     const f = flight(args.flight);
     return {
-      summary: `Rebook ${booking.id} from ${booking.flight_id} to ${args.flight}${f ? `, departs ${DATE(f.date)} ${f.departs}` : ""}`,
+      summary: `Rebook ${booking.id} from ${booking.flight_id} to ${args.flight}${f ? ` (${f.from}→${f.to}), departs ${DATE(f.date)} ${f.departs}` : ""}`,
       items: [
         { label: "Booking", value: booking.id },
         { label: "Flight", value: `${booking.flight_id} → ${args.flight}` },
+      ],
+    };
+  }
+  if (action === "request_upgrade" && booking) {
+    return {
+      summary: `Upgrade ${booking.id} (${booking.flight_id}) to ${nextCabin(booking.cabin)}`,
+      items: [
+        { label: "Booking", value: booking.id },
+        { label: "Cabin", value: `${booking.cabin} → ${nextCabin(booking.cabin)}` },
       ],
     };
   }
@@ -130,12 +151,12 @@ interface Who {
   sub?: string;
   agent?: string;
   membership?: Membership;
-  /** Set by the gateway when the call accepted an offer whose price differs from the list price (SPEC §11.3). */
+  /** Set by the gateway when the call accepted an offer: its binding price replaces the quote (SPEC §11.2). */
   price?: { amount: number; currency: string };
 }
 
 export function createMcpServer(store: Store, media: { uri: string; index: () => unknown }) {
-  const server = new McpServer({ name: "example-air", version: "0.4.0" });
+  const server = new McpServer({ name: "example-air", version: "0.5.0" });
   const who = (extra: { authInfo?: { extra?: Record<string, unknown> } }) => (extra.authInfo?.extra ?? {}) as Who;
   const mine = (id: string, w: Who) => {
     const b = store.bookings.get(id);
@@ -206,7 +227,7 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
       const b = mine(booking_id, w);
       if (!b) return fail("no such booking");
       const price = w.price ?? { amount: UPGRADE_PRICE, currency: "USD" };
-      b.cabin = b.cabin === "economy" ? "premium" : "first";
+      b.cabin = nextCabin(b.cabin);
       b.amount += price.amount;
       return json({ ...b, charged: price, perks: perksFor(w.membership) });
     },
@@ -215,7 +236,7 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
   server.registerTool(
     "rebook",
     {
-      description: "Move one of the signed-in person's bookings to another flight on the same route.",
+      description: "Move one of the signed-in person's bookings to another flight from the same airport.",
       inputSchema: { booking: z.string(), flight: z.string() },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
@@ -224,7 +245,7 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
       const from = b && FLIGHTS.find((f) => f.id === b.flight_id);
       const to = FLIGHTS.find((f) => f.id === flight);
       if (!b || !from) return fail("no such booking");
-      if (!to || store.cancelled.has(flight) || to.from !== from.from || to.to !== from.to) return fail("not a flight on the same route");
+      if (!to || store.cancelled.has(flight) || to.from !== from.from) return fail("not a flight from the same airport");
       const previous = b.flight_id;
       b.flight_id = flight;
       return json({ ...b, previous_flight: previous });

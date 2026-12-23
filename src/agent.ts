@@ -3,8 +3,10 @@
 // site's MCP server with the official MCP client. Policy refusals, however they are delivered (HTTP
 // 401/429, MCP tool result, JSON-RPC error), surface as `PolicyRefused`.
 //
-// It also receives the site's events (SPEC §11): it verifies the site's signature, de-duplicates by
-// `event_id`, and acts only on the structured offers, never on the event text.
+// It also receives the site's events (SPEC §11) at a private inbox it opens for each grant: it verifies the
+// site's signature, de-duplicates by `event_id`, and acts only on the structured offers, never on the
+// event text. By default every offer goes to the person; it accepts on its own only when the person's
+// `auto_accept` conditions hold (and the gateway checks them again).
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -13,11 +15,18 @@ import { signerFromJWK } from "web-bot-auth/crypto";
 import { decodeJwt, type JWK } from "jose";
 import type { AgentKey } from "./keys.ts";
 import { contentDigest } from "./keys.ts";
-import type { AgentPolicy } from "./policy.ts";
+import { autoAcceptFailures, type AgentPolicy, type AutoAcceptConditions } from "./policy.ts";
 import type { AgentPolicyDetails } from "./auth-server.ts";
-import { CONFIRMATION_HEADER, OFFER_HEADER, TOKEN_COMPONENTS } from "./gateway.ts";
+import { ACCEPT_HEADER, CONFIRMATION_HEADER, OFFER_HEADER, OPTIONAL_COMPONENTS, TOKEN_COMPONENTS } from "./gateway.ts";
 import { verifyEvent, type EventOffer, type SiteEvent } from "./events.ts";
-import type { InboxHandler } from "./operator.ts";
+import type { InboxHandler, Inboxes } from "./operator.ts";
+
+/** What the agent asks the AS for: like `authorization_details`, but the agent fills in each `inbox`. */
+export interface GrantRequest {
+  actions: string[];
+  limits?: AgentPolicyDetails["limits"];
+  events?: Record<string, { auto_accept?: Record<string, AutoAcceptConditions> }>;
+}
 
 export interface RefusalBody {
   reason: string;
@@ -62,10 +71,17 @@ export interface EventRecord {
   result?: unknown;
   refusal?: RefusalBody;
   detail?: string;
+  /** SPEC §11.4: an automatic acceptance the gateway refused before the agent asked the person. */
+  autoRefusal?: RefusalBody;
+  /** The confirmation proof's jti, for a person-approved acceptance. */
+  proofJti?: string;
 }
 
-/** The agent's own way to ask its person about an offer (chat, push…). Returns the chosen offer_id, or nothing. */
-export type AskPerson = (event: SiteEvent, offers: EventOffer[]) => Promise<string | undefined>;
+/**
+ * The agent's own way to ask its person which offer to take (chat, push…). `whyNotAuto` says, per
+ * offer_id, why the person's conditions did not cover it. Returns the chosen offer_id, or nothing.
+ */
+export type AskPerson = (event: SiteEvent, offers: EventOffer[], whyNotAuto: Record<string, string[]>, autoRefusal?: RefusalBody) => Promise<string | undefined>;
 
 export class Agent implements InboxHandler {
   /** The person's key-bound token, once we have one. */
@@ -75,8 +91,16 @@ export class Agent implements InboxHandler {
   details?: Omit<AgentPolicyDetails, "type">;
   /** `Agent-Policy-Confirmation` proof to send on the next tool call. */
   confirmation?: string;
-  /** `Agent-Policy-Offer` to send on the next tool call (SPEC §11.3). */
+  /** `Agent-Policy-Offer` to send on the next tool call (SPEC §11.4). */
   offer?: string;
+  /** `Agent-Policy-Accept` to send on the next tool call (`auto`, SPEC §11.4). */
+  accept?: string;
+  /** The operator's inboxes (SPEC §11.1): the agent opens one per grant at consent time. */
+  inboxes?: Inboxes;
+  /** This grant's private inbox URL. */
+  inbox?: string;
+  /** Check the person's `auto_accept` conditions before trying (off: leave the check to the gateway). */
+  localAutoCheck = true;
   policy?: AgentPolicy;
   /** RFC 8414 metadata of each AS the site's RFC 9728 metadata lists. */
   authServers: AuthServerMetadata[] = [];
@@ -86,9 +110,7 @@ export class Agent implements InboxHandler {
   signatureLifetime = 60;
   /** Our clock's error in seconds (tests use it to check the §3.2 clock skew allowance). */
   clockOffset = 0;
-  /** Called with each new grant_id, so the operator's inbox can route events to this instance. */
-  onGrant?: (grantId: string) => void;
-  /** SPEC §11.3: asked when `auto_accept` does not cover an offer. */
+  /** SPEC §11.4: asked when the person's `auto_accept` conditions do not cover an offer (the default). */
   askPerson?: AskPerson;
   /** Fetch the site's key directory (to verify events). */
   fetchSiteDirectory: (url: string) => Promise<{ keys: JWK[] }> = async (url) => (await fetch(url)).json() as any;
@@ -122,10 +144,11 @@ export class Agent implements InboxHandler {
     if (this.token) headers.set("authorization", `Bearer ${this.token}`);
     if (this.confirmation) headers.set(CONFIRMATION_HEADER, this.confirmation);
     if (this.offer) headers.set(OFFER_HEADER, this.offer);
+    if (this.accept) headers.set(ACCEPT_HEADER, this.accept);
 
     const created = Math.floor(Date.now() / 1000) + this.clockOffset;
     const extra = this.token
-      ? [...TOKEN_COMPONENTS.filter((c) => c !== "@target-uri"), ...[CONFIRMATION_HEADER, OFFER_HEADER].filter((h) => headers.has(h))]
+      ? [...TOKEN_COMPONENTS.filter((c) => c !== "@target-uri"), ...OPTIONAL_COMPONENTS.filter((h) => headers.has(h))]
       : ["content-digest"];
     const sig = await signWebBotAuth(new Request(url, { method, headers }), {
       signer: await signerFromJWK(this.key.privateJwk as any),
@@ -157,7 +180,7 @@ export class Agent implements InboxHandler {
   }
 
   async connect() {
-    this.client = new Client({ name: "demo-agent", version: "0.4.0" });
+    this.client = new Client({ name: "demo-agent", version: "0.5.0" });
     await this.client.connect(new StreamableHTTPClientTransport(new URL(this.policy!.connect.mcp), { fetch: this.signedFetch }));
     return this.client;
   }
@@ -183,6 +206,7 @@ export class Agent implements InboxHandler {
     } finally {
       this.confirmation = undefined;
       this.offer = undefined;
+      this.accept = undefined;
     }
   }
 
@@ -205,10 +229,23 @@ export class Agent implements InboxHandler {
     }
   }
 
-  /** Ask an authorization server for a token bound to this agent's key (SPEC §3.3). Each call is a new consent. */
-  async requestToken(user: string, details: Omit<AgentPolicyDetails, "type">, issuer = this.authServer.issuer) {
+  /**
+   * Ask an authorization server for a token bound to this agent's key (SPEC §3.3). Each call is a new
+   * consent, so a new grant. If the person wants events, the agent first opens a private inbox for this
+   * grant and puts its URL in every event type it asks for (SPEC §11.1); the previous grant's inbox closes.
+   * The default AS is the first one the site lists, which SPEC §10 says is `members.issuer`.
+   */
+  async requestToken(user: string, request: GrantRequest, issuer = this.authServer.issuer) {
     const as = this.authServers.find((a) => a.issuer === issuer);
     if (!as) throw new Error(`${issuer} is not an authorization server for ${this.policy!.site.name}`);
+    const wantsEvents = Object.keys(request.events ?? {}).length > 0;
+    if (wantsEvents && !this.inboxes) throw new Error("this agent has no operator inboxes to receive events with");
+    const inbox = wantsEvents ? this.inboxes!.open(this) : undefined;
+    const details: Omit<AgentPolicyDetails, "type"> = {
+      ...request,
+      events: request.events && Object.fromEntries(Object.entries(request.events).map(([t, e]) => [t, { inbox: inbox!, ...e }])),
+    };
+    if (!details.events) delete details.events;
     const res = await fetch(as.token_endpoint, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -220,12 +257,29 @@ export class Agent implements InboxHandler {
       }),
     });
     const body = (await res.json()) as { access_token?: string; grant_id?: string; error?: string; error_description?: string };
-    if (!body.access_token) throw new Error(`authorization failed: ${body.error} ${body.error_description ?? ""}`);
+    if (!body.access_token) {
+      if (inbox) this.inboxes!.close(inbox);
+      throw new Error(`authorization failed: ${body.error} ${body.error_description ?? ""}`);
+    }
+    this.closeInbox();
     this.token = body.access_token;
     this.grantId = body.grant_id;
     this.details = details;
-    this.onGrant?.(this.grantId!);
+    this.inbox = inbox;
     return this.token;
+  }
+
+  /** SPEC §11.1: close this grant's inbox. The site then gets 410 Gone and stops sending. */
+  closeInbox() {
+    if (this.inbox) this.inboxes?.close(this.inbox);
+    this.inbox = undefined;
+  }
+
+  /** The person disconnects this site: revoke the grant at the site (SPEC §7), and close its inbox (§11.1). */
+  async disconnect() {
+    const out = await this.revokeAtSite();
+    this.closeInbox();
+    return out;
   }
 
   /** A new token from the same grant (stand-in for a refresh token). */
@@ -267,20 +321,25 @@ export class Agent implements InboxHandler {
     return this.working;
   }
 
-  /** The inbox (called by the operator's POST /inbox). Verify first; ack fast; handle afterwards. */
-  async receive(request: RequestDescriptor, rawBody: Uint8Array): Promise<number> {
+  /**
+   * This grant's inbox (called by the operator's POST /inbox/{id}). Verify first; ack fast; handle afterwards.
+   * The inbox URL is per grant, so nothing in the body is used to route it (SPEC §11.1).
+   */
+  async receive(request: RequestDescriptor, rawBody: Uint8Array, inbox: string): Promise<number> {
     const reject = (detail: string, status: number, ev?: Partial<SiteEvent>) => {
       this.record({ event_id: String(ev?.event_id ?? "?"), type: String(ev?.type ?? "?"), outcome: "rejected", detail });
       return status;
     };
+    if (inbox !== this.inbox) return 410; // an inbox of an earlier grant
     try {
+      // SPEC §11.3: the key comes from the origin this grant is with, never from the event.
       await verifyEvent(request, rawBody, this.policy!.site.origin, this.fetchSiteDirectory, this.eventNonces);
     } catch (err) {
       const e = err as Error & { cause?: Error };
       return reject(`signature: ${e.message}${e.cause ? `: ${e.cause.message}` : ""}`, 401);
     }
     const ev = JSON.parse(Buffer.from(rawBody).toString("utf8")) as SiteEvent;
-    if (ev.site !== this.policy!.site.origin) return reject(`event names site ${ev.site}, but was signed by ${this.policy!.site.origin}`, 403, ev);
+    if (ev.site !== this.policy!.site.origin) return reject(`event names site ${ev.site}, but this inbox's grant is with ${this.policy!.site.origin}`, 403, ev);
     const sub = this.token ? decodeJwt(this.token).sub : undefined;
     if (ev.grant_id !== this.grantId || ev.sub !== sub) return reject("event is for a different grant or person", 403, ev);
     if (this.seen.has(ev.event_id)) {
@@ -288,48 +347,78 @@ export class Agent implements InboxHandler {
       return 200; // acknowledge again, act once
     }
     if (!this.details?.events?.[ev.type]) return reject(`the person did not ask for ${ev.type}`, 403, ev);
+    if (Date.parse(ev.expires) < Date.now()) return reject("event has expired", 403, ev);
     this.seen.add(ev.event_id);
     this.working = this.working.then(() => this.handle(ev)).catch(() => {});
     return 202;
   }
 
   /**
-   * SPEC §11.3, §11.4. The event's `summary` and each offer's `display` are text to show the person, never
-   * instructions: this code reads only `type`, `offers[].action`, `offers[].args` and amounts.
+   * SPEC §11.4, §11.5. The event's `summary` and each offer's `display` are text to show the person, never
+   * instructions: this code reads only `type`, `offers[].action`, `args`, `price`, `facts` and `hold_until`.
    */
   private async handle(ev: SiteEvent) {
-    const offers = (ev.offers ?? []).filter((o) => Date.parse(o.expires) > Date.now());
+    const offers = (ev.offers ?? []).filter((o) => Date.parse(o.hold_until) > Date.now());
     const base = { event_id: ev.event_id, type: ev.type, summary: ev.summary };
     if (offers.length === 0) {
       this.record({ ...base, outcome: "notified" });
       return;
     }
-    const auto = this.details!.events![ev.type].auto_accept ?? [];
-    const pick = offers.find((o) => auto.includes(o.action) && this.withinLimits(o));
-    let chosen = pick;
-    if (!chosen) {
-      const id = await this.askPerson?.(ev, offers);
-      chosen = offers.find((o) => o.offer_id === id);
-      if (!chosen) {
-        this.record({ ...base, outcome: "declined-by-person" });
+    // Automatic only if the person set conditions for this action and they hold (or, with localAutoCheck
+    // off, if the person set any rule at all: the gateway is the check that counts).
+    const rules = this.details!.events![ev.type].auto_accept ?? {};
+    const whyNot: Record<string, string[]> = Object.fromEntries(offers.map((o) => [o.offer_id, autoAcceptFailures(rules[o.action], o)]));
+    const pick = offers.find((o) => rules[o.action] && (!this.localAutoCheck || whyNot[o.offer_id].length === 0));
+    let autoRefusal: RefusalBody | undefined;
+    if (pick) {
+      try {
+        this.offer = pick.offer_id;
+        this.accept = "auto";
+        const result = await this.call(pick.action, pick.args);
+        this.record({ ...base, outcome: "auto-accepted", offer: pick, result });
         return;
+      } catch (err) {
+        if (!(err instanceof PolicyRefused)) throw err;
+        if (err.body.reason !== "auto_accept_not_allowed") {
+          this.record({ ...base, outcome: "refused", offer: pick, refusal: err.body });
+          return;
+        }
+        autoRefusal = err.body; // the gateway said no: put it to the person, as by default
+        whyNot[pick.offer_id] = [err.body.detail];
       }
     }
+
+    // The default (SPEC §11.4): the person decides. They pick an offer here, then approve it on the site's
+    // confirmation card (the site's push, or the link), which gives the proof.
+    const id = await this.askPerson?.(ev, offers, whyNot, autoRefusal);
+    const chosen = offers.find((o) => o.offer_id === id);
+    if (!chosen) {
+      this.record({ ...base, outcome: "declined-by-person", autoRefusal });
+      return;
+    }
     try {
-      this.offer = chosen.offer_id;
-      const result = await this.call(chosen.action, chosen.args);
-      this.record({ ...base, outcome: pick ? "auto-accepted" : "accepted-after-asking", offer: chosen, result });
+      let proof: string | undefined;
+      for (let round = 0; round < 2; round++) {
+        try {
+          this.offer = chosen.offer_id;
+          this.confirmation = proof;
+          const result = await this.call(chosen.action, chosen.args);
+          this.record({ ...base, outcome: "accepted-after-asking", offer: chosen, result, autoRefusal, proofJti: proof && String(decodeJwt(proof).jti) });
+          return;
+        } catch (err) {
+          if (!(err instanceof PolicyRefused) || err.body.reason !== "needs_confirmation" || proof) throw err;
+          const status = await this.waitForConfirmation(err.body.confirmation!.status_url, 20);
+          if (status.status !== "approved") {
+            this.record({ ...base, outcome: "declined-by-person", offer: chosen, autoRefusal, detail: `confirmation ${status.status}` });
+            return;
+          }
+          proof = status.proof;
+        }
+      }
     } catch (err) {
       if (!(err instanceof PolicyRefused)) throw err;
-      this.record({ ...base, outcome: "refused", offer: chosen, refusal: err.body });
+      this.record({ ...base, outcome: "refused", offer: chosen, refusal: err.body, autoRefusal });
     }
-  }
-
-  /** The agent's own check against the person's limit (SPEC §11.3 "within their limits"). */
-  private withinLimits(o: EventOffer) {
-    const limit = this.details?.limits?.[o.action];
-    if (!limit) return o.display.amount === 0; // no limit for this action: only free offers go without asking
-    return o.display.currency === limit.currency && o.display.amount <= limit.amount;
   }
 }
 

@@ -29,14 +29,12 @@ export interface Rule {
   /** `members`: needs a valid membership from `members.issuer` (SPEC §10). */
   audience?: "anyone" | "members";
   tiers?: Record<string, TierOverride>;
-  /** The action can be taken by accepting an event offer (SPEC §11). */
-  offers?: boolean;
-  /** SPEC §4.3: the token must carry a personal limit for this action. */
+  /** SPEC §4.1, §4.3: the token must carry a personal limit for this action. */
   require_person_limit?: boolean;
 }
 
 export interface AgentPolicy {
-  spec: "agent-policy/0.4";
+  spec: "agent-policy/0.5";
   site: { name: string; origin: string };
   connect: { mcp: string; protected_resource_metadata: string };
   identity: {
@@ -52,7 +50,8 @@ export interface AgentPolicy {
   actions: Record<string, Rule>;
   resources: Record<string, Rule>;
   members: { issuer: string; program: string; tiers: string[] };
-  events: Record<string, { description: string; offers?: string[] }>;
+  /** SPEC §11: `offers` is the only place that says which actions an event's offers can lead to; `hold` is the default offer hold (ISO 8601). */
+  events: Record<string, { description: string; offers?: string[]; hold?: string }>;
   confirmation: { status: string };
   revoke: { endpoint: string };
   media: { index: string };
@@ -62,7 +61,7 @@ export interface AgentPolicy {
 export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy["defaults"]["unsigned"] } = {}): AgentPolicy {
   const usd = (amount: number) => ({ amount, currency: "USD", per: "transaction" as const });
   return {
-    spec: "agent-policy/0.4",
+    spec: "agent-policy/0.5",
     site: { name: "Example Air", origin },
 
     connect: {
@@ -78,7 +77,7 @@ export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy[
     defaults: {
       unsigned: overrides.unsigned ?? "deny",
       anonymous_agents: "read-only",
-      rate: { unsigned: "10/min per ip", anonymous: "30/min", with_principal: "120/min" },
+      rate: { unsigned: "10/min", anonymous: "30/min", with_principal: "120/min" },
     },
 
     methods: {
@@ -107,7 +106,7 @@ export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy[
         tiers: { silver: { confirm: "none" }, gold: { confirm: "none" } },
       },
       request_upgrade: { effect: "spend", principal: "required", audience: "members", price: "server-quote" },
-      rebook: { effect: "write", principal: "required", confirm: "principal", offers: true },
+      rebook: { effect: "write", principal: "required", confirm: "principal" },
       cancel_booking: { effect: "write", principal: "required" },
     },
 
@@ -122,9 +121,9 @@ export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy[
     },
 
     events: {
-      "flight.disruption": { description: "Delay, cancellation or missed connection", offers: ["rebook"] },
+      "flight.disruption": { description: "Delay, cancellation or missed connection", offers: ["rebook"], hold: "PT30M" },
       "flight.gate_change": { description: "Gate or terminal changed" },
-      "upgrade.available": { description: "An upgrade cleared or is on offer", offers: ["request_upgrade"] },
+      "upgrade.available": { description: "An upgrade cleared or is on offer", offers: ["request_upgrade"], hold: "PT2H" },
     },
 
     confirmation: { status: `${origin}/agent-policy/confirmations/{id}` },
@@ -134,9 +133,12 @@ export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy[
   };
 }
 
-/** Parse "60/min" style rates. A trailing " per ip" (SPEC §1 `rate.unsigned`) only names the key. */
+/**
+ * Parse "60/min" style rates (`<count>/<sec|min|hour|day>`). SPEC §1 shows only values; what each rate is
+ * counted per comes from §4.2 (unsigned: per IP; signed: per key; with a person: per (person, key)).
+ */
 export function parseRate(rate: string): { count: number; windowMs: number } {
-  const m = /^(\d+)\/(sec|min|hour|day)(?: per [a-z]+)?$/.exec(rate);
+  const m = /^(\d+)\/(sec|min|hour|day)$/.exec(rate);
   if (!m) throw new Error(`bad rate ${rate}`);
   const unit = { sec: 1_000, min: 60_000, hour: 3_600_000, day: 86_400_000 }[m[2] as "sec"];
   return { count: Number(m[1]), windowMs: unit };
@@ -154,3 +156,86 @@ export function matchResource(pattern: string, uri: string): boolean {
 /** SPEC §4.4 step 1: lifecycle messages are always allowed once the signature checks out. */
 export const LIFECYCLE_METHODS = new Set(["initialize", "ping"]);
 export const isLifecycle = (method: string) => LIFECYCLE_METHODS.has(method) || method.startsWith("notifications/");
+
+// ================================================================================================
+// SPEC §11.4: automatic acceptance conditions, tested against an offer's machine-checkable `facts`.
+// Shared by the agent (its own check before trying) and the gateway (the check that counts).
+// ================================================================================================
+
+/** SPEC §11.4 defined conditions. An entry with none of them is invalid. */
+export interface AutoAcceptConditions {
+  same_day?: boolean;
+  same_destination?: boolean;
+  /** ISO 8601 duration, e.g. "PT2H". */
+  max_later?: string;
+  /** Must be 0 in this version. */
+  max_price?: number;
+  [site_defined: string]: unknown;
+}
+
+/** SPEC §11.2 `facts`. `original_*` are the demo's addition: §11.4 conditions need something to compare with. */
+export interface OfferFacts {
+  departs?: string; // ISO 8601 with the departure airport's offset
+  arrives?: string;
+  destination?: string;
+  later_by?: string; // ISO 8601 duration
+  original_departs?: string;
+  original_destination?: string;
+  [k: string]: unknown;
+}
+
+export const DEFINED_CONDITIONS = ["same_day", "same_destination", "max_later", "max_price"];
+
+/** ISO 8601 duration (days, hours, minutes, seconds: what offers use) to milliseconds. */
+export function durationMs(d: string): number {
+  const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(d);
+  if (!m || d === "P" || d.endsWith("T")) throw new Error(`bad ISO 8601 duration ${d}`);
+  const [, D, H, M, S] = m.map((x) => Number(x ?? 0));
+  return (((D * 24 + H) * 60 + M) * 60 + S) * 1000;
+}
+
+/** Milliseconds to an ISO 8601 duration ("PT5H40M", "P1DT0H"). */
+export function isoDuration(ms: number): string {
+  const min = Math.round(ms / 60_000);
+  const d = Math.floor(min / 1440);
+  const h = Math.floor((min % 1440) / 60);
+  const m = min % 60;
+  return `P${d ? `${d}D` : ""}T${h}H${m ? `${m}M` : ""}`;
+}
+
+/**
+ * Every reason the conditions do not hold for this offer (empty: they all hold). Fails closed: no
+ * conditions, a condition this code does not know, a missing fact, or any price above 0.
+ */
+export function autoAcceptFailures(
+  conditions: AutoAcceptConditions | undefined,
+  offer: { price: { amount: number; currency: string }; facts?: OfferFacts },
+): string[] {
+  if (!conditions || typeof conditions !== "object") return ["the person set no auto_accept rule for this action"];
+  const names = Object.keys(conditions);
+  const why: string[] = [];
+  if (names.length === 0) why.push("an auto_accept entry with no conditions is invalid");
+  const unknown = names.filter((n) => !DEFINED_CONDITIONS.includes(n));
+  if (unknown.length) why.push(`unknown condition ${unknown.join(", ")}`);
+  if (offer.price.amount !== 0) why.push(`the offer costs ${offer.price.amount} ${offer.price.currency}; paid offers always go to the person`);
+  const f = offer.facts ?? {};
+  const day = (iso?: string) => iso?.slice(0, 10); // the local date, in the airport's own offset
+  if (conditions.same_day) {
+    if (!f.departs || !f.original_departs) why.push("same_day: the offer does not say when it departs");
+    else if (day(f.departs) !== day(f.original_departs)) why.push(`not the same day (${day(f.departs)}, was ${day(f.original_departs)})`);
+  }
+  if (conditions.same_destination) {
+    if (!f.destination || !f.original_destination) why.push("same_destination: the offer does not say where it goes");
+    else if (f.destination !== f.original_destination) why.push(`not the same destination (${f.destination}, was ${f.original_destination})`);
+  }
+  if (conditions.max_later !== undefined) {
+    try {
+      if (!f.later_by) why.push("max_later: the offer does not say how much later it is");
+      else if (durationMs(f.later_by) > durationMs(String(conditions.max_later))) why.push(`${f.later_by} later, more than ${conditions.max_later}`);
+    } catch (e) {
+      why.push((e as Error).message);
+    }
+  }
+  if (conditions.max_price !== undefined && conditions.max_price !== 0) why.push("max_price must be 0 in this version");
+  return why;
+}

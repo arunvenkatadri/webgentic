@@ -1,17 +1,21 @@
 // npm run demo [-- --confirm=auto|prompt] [-- --consent=yes|no]
 //
-// An airline day with Agent Policy (agent-policy/0.4) at Example Air, printing each step:
-//   Alice, a gold Example Air Miles member, has her agent book a flight, change her seat with no prompt,
-//   receive a cancellation and rebook automatically within her limits. Carol is not a member, and her
-//   agent is refused an upgrade.
+// An airline day with Agent Policy (agent-policy/0.5) at Example Air, printing each step:
+//   Alice, a gold Example Air Miles member, has her agent book a flight and change her seat with no prompt.
+//   Example Air then reaches her agent at the private inbox it made for this grant: a cancellation whose
+//   offers go to her (she picks one and approves it), a second one her own conditions let the agent accept
+//   alone, a diversion outside those conditions (back to her), and a paid upgrade the site refuses to let
+//   the agent accept alone. Carol is not a member, and her agent is refused an upgrade. Alice disconnects:
+//   the grant is revoked and the inbox closes, so the site stops sending.
 import { createInterface } from "node:readline/promises";
 import { createHash } from "node:crypto";
 import { decodeJwt, decodeProtectedHeader } from "jose";
 import { startStack } from "./stack.ts";
 import { generateAgentKey } from "./keys.ts";
-import { Agent, PolicyRefused, type EventRecord } from "./agent.ts";
+import { Agent, PolicyRefused, type EventRecord, type RefusalBody } from "./agent.ts";
 import type { ConfirmRequest } from "./auth-server.ts";
 import type { EventOffer, SiteEvent } from "./events.ts";
+import type { Offer } from "./gateway.ts";
 
 const flag = (name: string, dflt: string) =>
   process.argv.find((a) => a.startsWith(`--${name}=`))?.split("=")[1] ?? dflt;
@@ -19,6 +23,8 @@ const confirmMode = flag("confirm", "auto");
 const consent = flag("consent", "yes") === "yes";
 /** --confirm=auto: the person declines the first request and approves the rest. */
 const script = [false];
+/** --confirm=auto: which offer the person picks in the agent's chat, scene by scene. */
+let pickScript: { pick: (offers: EventOffer[]) => EventOffer | undefined; text: string } = { pick: () => undefined, text: "takes none" };
 
 const c = { dim: "\x1b[2m", bold: "\x1b[1m", green: "\x1b[32m", red: "\x1b[31m", yellow: "\x1b[33m", cyan: "\x1b[36m", reset: "\x1b[0m" };
 let n = 0;
@@ -33,6 +39,34 @@ let personName = "Alice";
 const person = (msg: string) => console.log(`   ${c.yellow}[${personName}] ${msg}${c.reset}`);
 const site = (msg: string) => console.log(`   ${c.dim}[Example Air] ${msg}${c.reset}`);
 
+/** The agent asks its person which offer to take (SPEC §11.4: every offer goes to the person by default). */
+async function choose(ev: SiteEvent, offers: EventOffer[], whyNot: Record<string, string[]>, autoRefusal?: RefusalBody): Promise<string | undefined> {
+  if (autoRefusal) {
+    console.log(`   ${c.red}✘ automatic acceptance refused (tool result, isError): ${c.bold}${autoRefusal.reason}${c.reset}${c.red} — ${autoRefusal.detail}${c.reset}`);
+    info("so the agent puts the offer to Alice, as it would by default");
+  }
+  person(`agent asks in chat: "${ev.summary}. Which one?"`);
+  offers.forEach((o, i) =>
+    info(`${c.dim}   ${i + 1}. ${o.display.summary} · ${o.price.amount} ${o.price.currency} · held until ${o.hold_until.slice(11, 16)} UTC · not automatic: ${whyNot[o.offer_id].join("; ").replace(/^offer \S+: /, "")}${c.reset}`),
+  );
+  if (confirmMode === "prompt") {
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    const answer = await rl.question(`   ${c.yellow}[${personName}] which offer? [1-${offers.length}, or Enter for none] ${c.reset}`);
+    rl.close();
+    return offers[Number(answer) - 1]?.offer_id;
+  }
+  const o = pickScript.pick(offers);
+  person(`${pickScript.text} (--confirm=auto)`);
+  return o?.offer_id;
+}
+
+/** The site's own record of how an offer was accepted (SPEC §11.4: it can tell, and prove later). */
+function siteRecord(o: Offer | undefined) {
+  if (!o?.accepted) return site(`offer ${o?.offer_id}: not accepted`);
+  const a = o.accepted;
+  site(`records ${o.offer_id} accepted ${a.how === "person" ? `by the person, proof jti ${a.proof_jti.slice(0, 8)}…` : `automatically under the token's auto_accept ${JSON.stringify(a.conditions)}`}`);
+}
+
 async function ask(question: string, auto: boolean, autoText: string): Promise<boolean> {
   if (confirmMode === "prompt") {
     const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -45,7 +79,9 @@ async function ask(question: string, auto: boolean, autoText: string): Promise<b
 }
 
 /** The person's phone: the AS pushes the site's card (SPEC §5.5). */
+let approvalsSeen = 0;
 async function approve(req: ConfirmRequest, from: string): Promise<boolean> {
+  approvalsSeen++;
   await new Promise((r) => setTimeout(r, 100)); // let the agent print the refusal first
   const d = req.authorization_details[0].display;
   person(`push from the ${from} app: "${req.binding_message}"${d.amount !== undefined ? `, ${d.amount} ${d.currency}` : ""}`);
@@ -70,14 +106,15 @@ function printEvent(rec: EventRecord) {
   const tag = `${c.cyan}[agent inbox]${c.reset}`;
   if (rec.outcome === "rejected") return info(`${tag} ${c.red}rejected ${rec.event_id}: ${rec.detail}${c.reset}`);
   if (rec.outcome === "duplicate") return info(`${tag} ${rec.event_id} again: duplicate event_id, acknowledged, not acted on`);
-  if (rec.outcome === "notified") return info(`${tag} ${rec.type}: passed to Alice as text, no action taken: ${JSON.stringify(rec.summary)}`);
+  if (rec.outcome === "notified") return info(`${tag} ${rec.type}: passed to ${personName} as text, no action taken: ${JSON.stringify(rec.summary)}`);
   if (rec.outcome === "auto-accepted" || rec.outcome === "accepted-after-asking") {
     const r = rec.result as any;
+    const how = rec.outcome === "auto-accepted" ? "accepted automatically, with Agent-Policy-Offer + Agent-Policy-Accept: auto" : `accepted with Agent-Policy-Offer + ${personName}'s confirmation proof`;
     return ok(
-      `${rec.outcome === "auto-accepted" ? "auto-accepted" : "accepted after asking"} ${rec.offer!.offer_id} (${rec.offer!.action} ${JSON.stringify(rec.offer!.args)}) with Agent-Policy-Offer: ` +
-        (rec.offer!.action === "rebook" ? `${r.id} moved ${r.previous_flight} → ${r.flight_id}` : `${r.id} now ${r.cabin}, charged ${r.charged.amount} ${r.charged.currency}`),
+      `${how}: ` + (rec.offer!.action === "rebook" ? `${r.id} moved ${r.previous_flight} → ${r.flight_id}` : `${r.id} now ${r.cabin}, charged ${r.charged.amount} ${r.charged.currency}`),
     );
   }
+  if (rec.outcome === "declined-by-person") return info(`${tag} ${personName} said no${rec.detail ? ` (${rec.detail})` : ""}: nothing changed`);
   if (rec.outcome === "refused") return info(`${tag} ${c.red}offer refused: ${rec.refusal!.reason} — ${rec.refusal!.detail}${c.reset}`);
   info(`${tag} ${rec.type}: ${rec.outcome}`);
 }
@@ -93,8 +130,9 @@ async function main() {
   const key = await generateAgentKey();
   stack.publishKey(key.publicJwk);
   const agent = new Agent(stack.operatorUrl, key);
-  agent.onGrant = (g) => stack.registerInbox(g, agent);
+  agent.inboxes = stack.inboxes;
   agent.onEvent = printEvent;
+  agent.askPerson = choose;
   console.log(`${c.dim}Example Air (and its loyalty sign-in): ${stack.siteUrl}   Acme ID: ${stack.authUrl}   agent operator: ${stack.operatorUrl} (served at ${stack.operatorLocalUrl})${c.reset}`);
   console.log(`${c.dim}agent key thumbprint (keyid / cnf.jkt): ${key.jkt}${c.reset}`);
 
@@ -111,14 +149,13 @@ async function main() {
         rule.ceiling && `ceiling=${rule.ceiling.amount} ${rule.ceiling.currency}/${rule.ceiling.per}`,
         rule.price && `price=${rule.price}`,
         rule.audience && `audience=${rule.audience}`,
-        rule.offers && "offers",
         rule.tiers && `tiers: ${Object.entries(rule.tiers).map(([t, o]) => `${t}→${o.confirm ? `confirm=${o.confirm}` : `ceiling=${o.ceiling!.amount}`}`).join(", ")}`,
       ].filter(Boolean);
       info(`  ${name.padEnd(16)} effect=${rule.effect.padEnd(6)} ${extras.join(" ")}`);
     }
     info(`members: ${policy.members.program} (${policy.members.tiers.join("/")}), issued by ${policy.members.issuer}`);
-    info(`events: ${Object.entries(policy.events).map(([t, e]) => `${t}${e.offers ? ` (offers ${e.offers})` : ""}`).join(", ")}`);
-    info(`authorization servers: ${agent.authServers.map((a) => `${a.service_name} ${a.issuer}`).join(", ")}`);
+    info(`events: ${Object.entries(policy.events).map(([t, e]) => `${t}${e.offers ? ` (offers ${e.offers}, held ${e.hold})` : ""}`).join(", ")}`);
+    info(`authorization servers: ${agent.authServers.map((a) => `${a.service_name} ${a.issuer}`).join(", ")} (members.issuer listed first)`);
 
     step("Connect to MCP (one Web Bot Auth signature on every request)");
     await agent.connect();
@@ -160,23 +197,25 @@ async function main() {
 
     part("Alice, a gold Example Air Miles member");
 
-    step(`Alice signs in with Example Air and grants her agent a token (${policy.members.issuer})`);
+    step(`Alice signs in with Example Air (members.issuer, the first AS listed) and grants her agent a token`);
     person(consent ? "consents on the Example Air sign-in page (--consent=yes)" : "does not consent (--consent=no)");
-    const token = await agent.requestToken(
-      "user:alice",
-      {
-        actions: ["book_flight", "change_seat", "rebook", "request_upgrade"],
-        limits: { book_flight: { amount: 500, currency: "USD", per: "day" } },
-        events: { "flight.disruption": { auto_accept: ["rebook"] }, "flight.gate_change": {}, "upgrade.available": {} },
+    if (consent) person(`sets one standing rule: "rebook me without asking if it's the same day, to the same airport, at most 2 hours later, and free"`);
+    const token = await agent.requestToken("user:alice", {
+      actions: ["book_flight", "change_seat", "rebook", "request_upgrade"],
+      limits: { book_flight: { amount: 500, currency: "USD", per: "day" } },
+      events: {
+        "flight.disruption": { auto_accept: { rebook: { same_day: true, same_destination: true, max_later: "PT2H", max_price: 0 } } },
+        "flight.gate_change": {},
+        "upgrade.available": { auto_accept: { request_upgrade: { max_price: 0 } } },
       },
-      policy.members.issuer,
-    );
+    });
     const claims = decodeJwt(token);
     info(`iss=${claims.iss}  sub=${claims.sub}  grant_id=${claims.grant_id}  act=${JSON.stringify(claims.act)}`);
     info(`membership=${JSON.stringify(claims.membership)}`);
     const d = (claims.authorization_details as any[])[0];
     info(`actions=${JSON.stringify(d.actions)}  limits=${JSON.stringify(d.limits)}`);
-    info(`events=${JSON.stringify(d.events)}`);
+    info(`private inbox for this grant (made by the agent at consent time): ${agent.inbox!.replace(/[^/]{12}$/, "…")}`);
+    for (const [t, e] of Object.entries(d.events as Record<string, any>)) info(`  events.${t}: inbox ✓${e.auto_accept ? `  auto_accept=${JSON.stringify(e.auto_accept)}` : ""}`);
     ok((claims.cnf as any)?.jkt === key.jkt ? "cnf.jkt == the agent's signing key thumbprint" : "unexpected cnf");
 
     step("Someone on the path copies a signed request that carries the token, and sends it again");
@@ -241,36 +280,57 @@ async function main() {
       flight: "EA100",
     });
     await agent.idle();
-    ok(`the agent verified Example Air's signature (key from ${stack.siteUrl}/.well-known/http-message-signatures-directory), and acted on nothing: event text is data`);
+    ok(`checked the grant, sent to this grant's inbox; the agent verified the signature with the key from ${stack.siteUrl} (the origin of its grant), and acted on nothing: event text is data`);
 
-    step("Operations cancels EA100. Alice's agent inbox is flaky: one 503, then an acknowledgement is lost");
+    step("Operations cancels EA100. The offers go to Alice: neither meets her rule. The inbox is flaky: one 503, then a lost ack");
     stack.operator.failNext(1);
     stack.operator.dropNextAck();
-    const [r] = await stack.site.cancelFlight("EA100");
+    pickScript = { pick: (offers) => offers.find((o) => o.args.flight === "EA104"), text: "picks EA104, the same day" };
+    const [r1] = await stack.site.cancelFlight("EA100");
     await agent.idle();
-    info(`delivered after ${r.sent[0].attempts.length} attempts; the agent acted once`);
-    const now = await agent.readResource(`bookings://${booking.id}`);
-    ok(`resources/read bookings://${booking.id}: ${now.flight_id}, seat ${now.seat}, ${now.status}; Alice was not asked (she chose auto_accept: rebook)`);
+    info(`delivered after ${r1.sent[0].attempts.length} attempts; the agent acted once`);
+    const first = agent.events.find((e) => e.outcome === "accepted-after-asking")!;
+    siteRecord(stack.site.gateway.offers.get(first.offer!.offer_id));
 
     step("The agent tries the used offer again, and the other offer with changed arguments");
-    const rec = agent.events.find((e) => e.outcome === "auto-accepted")!;
-    const spare = [...stack.site.gateway.offers.values()].find((o) => o.args.booking === booking.id && o.offer_id !== rec.offer!.offer_id)!;
-    agent.offer = rec.offer!.offer_id;
-    await expectRefusal(() => agent.call("rebook", rec.offer!.args));
+    const spare = r1.events[0].offers!.find((o) => o.offer_id !== first.offer!.offer_id)!;
+    agent.offer = first.offer!.offer_id;
+    await expectRefusal(() => agent.call("rebook", first.offer!.args));
     agent.offer = spare.offer_id;
     await expectRefusal(() => agent.call("rebook", { booking: booking.id, flight: "EA104" }));
 
-    step("upgrade.available: a complimentary upgrade. Alice allowed the event but not auto_accept, so the agent asks her");
-    agent.askPerson = async (ev: SiteEvent, offers: EventOffer[]) => {
-      person(`agent asks in chat: "${ev.summary}. ${offers[0].display.summary}. Take it?"`);
-      return (await ask("take the upgrade?", true, "takes it")) ? offers[0].offer_id : undefined;
-    };
+    step("EA104 is cancelled too. EA106 leaves 1h20m later, same day, same airport, free: within Alice's rule");
+    approvalsSeen = 0;
+    await stack.site.cancelFlight("EA104");
+    await agent.idle();
+    info(`Alice was not asked (${approvalsSeen} approval cards); the gateway checked her conditions against the offer's facts itself`);
+    siteRecord([...stack.site.gateway.offers.values()].find((o) => o.accepted?.how === "auto"));
+
+    step("A ground stop at JFK delays EA106 by 4 hours. The only offer flies to Newark: outside her rule, so it goes to her");
+    pickScript = { pick: () => undefined, text: "says no: she needs JFK, and will wait" };
+    await stack.site.disrupt(booking.id, { summary: "EA106 delayed 4 hours: ground stop at JFK", to: ["EA120"] });
+    await agent.idle();
+    const now = await agent.readResource(`bookings://${booking.id}`);
+    ok(`resources/read bookings://${booking.id}: ${now.flight_id}, seat ${now.seat}, ${now.cabin}, ${now.status}`);
+
+    step("upgrade.available: premium for $150. Alice's upgrade rule is free-only; this time her agent leaves the check to the site");
+    agent.localAutoCheck = false;
+    pickScript = { pick: (offers) => offers[0], text: "takes it for $150" };
     await stack.site.publish("user:alice", "upgrade.available", {
-      summary: `Your upgrade on ${now.flight_id} has cleared`,
-      offers: [{ action: "request_upgrade", args: { booking_id: booking.id }, display: { summary: "Premium cabin, complimentary for gold", amount: 0, currency: "USD" } }],
+      summary: `Premium has space on ${now.flight_id}`,
+      offers: [
+        {
+          action: "request_upgrade",
+          args: { booking_id: booking.id },
+          price: { amount: 150, currency: "USD" },
+          facts: { cabin: "premium", flight: now.flight_id },
+          display: { summary: `Upgrade ${booking.id} to premium for $150` },
+        },
+      ],
     });
     await agent.idle();
-    info(`(request_upgrade lists for $200; the accepted offer set the price)`);
+    agent.localAutoCheck = true;
+    info("(request_upgrade lists for $200; the offer's binding price replaced the quote)");
 
     part("Carol, who is not a member");
     personName = "Carol";
@@ -283,10 +343,10 @@ async function main() {
     await carol.connect();
     await carol.requestToken("user:carol", { actions: ["book_flight", "change_seat", "request_upgrade"], limits: { book_flight: { amount: 500, currency: "USD", per: "day" } } }, stack.authUrl);
     info(`iss=${decodeJwt(carol.token!).iss} (Acme ID), no membership claim`);
-    const c1 = await expectRefusal(() => carol.call("book_flight", { flight_id: "EA104" }));
+    const c1 = await expectRefusal(() => carol.call("book_flight", { flight_id: "EA210" }));
     const cs = await carol.waitForConfirmation(c1.body.confirmation!.status_url);
     carol.confirmation = cs.proof;
-    const cb = await carol.call("book_flight", { flight_id: "EA104" });
+    const cb = await carol.call("book_flight", { flight_id: "EA210" });
     ok(`booked ${cb.id}: ${cb.flight_id}, perks: ${JSON.stringify(cb.perks)} (Example Air pushed the card through Acme ID with CIBA)`);
 
     step("Carol's agent asks for an upgrade");
@@ -308,22 +368,31 @@ async function main() {
     part("Revocation");
     personName = "Alice";
 
-    step("Alice revokes her agent at Example Air: POST revoke.endpoint (token in Authorization, signed)");
-    const rv = await agent.revokeAtSite();
-    ok(`revoked grant ${rv.revoked.grant_id} here, and forwarded to ${rv.forwarded_to} (RFC 7009)`);
+    step("Alice disconnects Example Air in her agent: it revokes the grant at the site, and closes the grant's inbox");
+    const inbox = agent.inbox!;
+    const rv = await agent.disconnect();
+    ok(`revoked grant ${rv.revoked.grant_id} at Example Air, forwarded to ${rv.forwarded_to} (RFC 7009); inbox closed`);
     await expectRefusal(() => agent.call("change_seat", { booking_id: booking.id, seat: "3A" }));
+    const reads = await agent.call("search_flights", { from: "SFO", to: "JFK" });
+    ok(`search_flights with the revoked token still works (${reads.length} flights): reads an anonymous agent could make are not refused`);
     try {
       await agent.refreshToken();
     } catch (e) {
       console.log(`   ${c.red}✘ a new token from the same grant: ${(e as Error).message.trim()}${c.reset}`);
     }
-    const rr = await stack.site.publish("user:alice", "flight.gate_change", { summary: "EA104 gate C3" });
-    info(`a later gate change: sent ${rr.sent.length}, skipped (${rr.skipped.map((s) => s.why).join(", ")})`);
+
+    step("A later gate change: the site checks the grant before delivering, and stops");
+    const g1 = await stack.site.publish("user:alice", "flight.gate_change", { summary: "EA106 gate C3" });
+    info(`sent ${g1.sent.length}, skipped: ${g1.skipped.map((s) => s.why).join(", ")}`);
+    const g2 = await stack.site.publish("user:alice", "flight.gate_change", { summary: "EA106 gate C3", skipGrantCheck: true });
+    info(`a site that skipped that check reaches ${inbox.replace(/[^/]{12}$/, "…")}: ${g2.sent[0].attempts.map((a) => a.status).join(", ")} → ${g2.sent[0].gone ? "Gone, stops (no retries)" : "?"}`);
+    const g3 = await stack.site.publish("user:alice", "flight.gate_change", { summary: "EA106 gate C4", skipGrantCheck: true });
+    info(`and never sends there again: skipped (${g3.skipped.map((s) => s.why).join(", ")})`);
 
     step("Drop the token: the key still acts anonymously");
     agent.token = undefined;
     const again = await agent.call("search_flights", { from: "SFO", to: "JFK" });
-    ok(`search works (${again.length} flights; EA100 is cancelled): revocation removed Alice's grant, not the agent's identity`);
+    ok(`search works (${again.length} flights; EA100 and EA104 are cancelled): revocation removed Alice's grant, not the agent's identity`);
 
     step("Key compromise: the operator removes the key from its Web Bot Auth directory");
     stack.unpublishKey(key.jkt);

@@ -7,9 +7,9 @@ import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { HTTP_MESSAGE_SIGNATURES_DIRECTORY } from "web-bot-auth";
 import { createRemoteJWKSet, type JWK } from "jose";
-import { buildPolicy, type AgentPolicy } from "./policy.ts";
+import { buildPolicy, isoDuration, type AgentPolicy, type OfferFacts } from "./policy.ts";
 import { Gateway, type Caller, type GrantSeen, type TrustedIssuer } from "./gateway.ts";
-import { convert, createMcpServer, describe, FLIGHTS, quote, Store } from "./mcp.ts";
+import { convert, createMcpServer, describe, FLIGHTS, quote, Store, type Flight } from "./mcp.ts";
 import { generateAgentKey, sha256Hex } from "./keys.ts";
 import { EventOutbox, type DeliveryResult, type SiteEvent } from "./events.ts";
 
@@ -58,8 +58,23 @@ export function buildMediaIndex() {
   };
 }
 
-/** The operator's key directory, plus the agent's inbox (SPEC §11.1). */
-export type OperatorDirectory = { keys: JWK[]; agent_inbox?: string };
+/** The operator's key directory. */
+export type OperatorDirectory = { keys: JWK[] };
+
+/** An offer the site wants to make in an event (SPEC §11.2), before it is bound to a grant. */
+export interface OfferInput {
+  action: string;
+  args: Record<string, unknown>;
+  price: { amount: number; currency: string };
+  facts: OfferFacts;
+  display: { summary: string };
+}
+
+/** Why an event did not go to a grant. */
+export interface Skipped {
+  grant_id: string;
+  why: string;
+}
 
 export interface SiteOptions {
   origin: string;
@@ -105,8 +120,10 @@ export async function createSite(opts: SiteOptions) {
     if (!res.ok) throw new Error(`key directory ${url} returned ${res.status}`);
     return (await res.json()) as OperatorDirectory;
   };
-  /** Grants seen in verified tokens: where events may go and which types the person allowed (SPEC §11.1). */
+  /** Grants seen in verified tokens: their inboxes and which types the person allowed (SPEC §11.1). */
   const grants = new Map<string, GrantSeen>();
+  /** Inboxes that answered 410 Gone: never sent to again (SPEC §11.1). */
+  const closedInboxes = new Set<string>();
 
   const gateway = new Gateway({
     policy,
@@ -118,38 +135,44 @@ export async function createSite(opts: SiteOptions) {
     onGrant: (g) => grants.set(g.grantId, g),
   });
 
-  // SPEC §11.2: the site's own event-signing key, in its own key directory.
+  // SPEC §11.3: the site's own event-signing key, in its own key directory.
   const eventKey = await generateAgentKey();
   const outbox = new EventOutbox({ key: eventKey, fetch: netFetch, baseDelayMs: opts.retryBaseMs ?? 200, onAttempt: opts.onDeliveryAttempt });
 
   /**
-   * Send an event to every grant of `sub` that asked for this type (SPEC §11.1: never to a grant that
-   * didn't). Offers are made per grant, bound to `sub`, `grant_id` and the exact arguments (SPEC §11.3).
+   * Send an event to every grant of `sub` that asked for this type, at that grant's private inbox
+   * (SPEC §11.1). Before each delivery, check the grant is still active: this site's revocation list,
+   * then introspection. Offers are made per grant, bound to `sub`, `grant_id` and the exact arguments.
+   * `skipGrantCheck` exists only to show what a closed inbox answers (a site MUST NOT skip the check).
    */
   async function publish(
     sub: string,
     type: string,
-    e: { summary: string; ttlMs?: number; offers?: { action: string; args: Record<string, unknown>; display: { summary: string; amount: number; currency: string } }[]; [k: string]: unknown },
-  ): Promise<{ sent: DeliveryResult[]; skipped: { grant_id: string; why: string }[] }> {
+    e: { summary: string; ttlMs?: number; offers?: OfferInput[]; skipGrantCheck?: boolean; [k: string]: unknown },
+  ): Promise<{ sent: DeliveryResult[]; skipped: Skipped[]; events: SiteEvent[] }> {
     const sent: DeliveryResult[] = [];
-    const skipped: { grant_id: string; why: string }[] = [];
+    const skipped: Skipped[] = [];
+    const events: SiteEvent[] = [];
     if (!policy.events[type]) throw new Error(`${type} is not in agent-policy.json events`);
-    const { offers = [], ttlMs = 60_000, ...rest } = e;
+    const { offers = [], ttlMs = 60_000, skipGrantCheck = false, ...rest } = e;
     const expires = new Date(Date.now() + ttlMs).toISOString();
     for (const g of grants.values()) {
       if (g.sub !== sub) continue;
-      if (gateway.revoked.has(g.grantId)) {
-        skipped.push({ grant_id: g.grantId, why: "grant revoked" });
-        continue;
-      }
-      if (!g.events[type]) {
+      const inbox = g.events[type]?.inbox;
+      if (!inbox) {
         skipped.push({ grant_id: g.grantId, why: `the person did not ask for ${type}` });
         continue;
       }
-      const dir = await fetchDirectory(new URL(HTTP_MESSAGE_SIGNATURES_DIRECTORY, g.agent).href).catch(() => undefined);
-      if (!dir?.agent_inbox) {
-        skipped.push({ grant_id: g.grantId, why: "the agent publishes no inbox" });
+      if (closedInboxes.has(inbox)) {
+        skipped.push({ grant_id: g.grantId, why: "the inbox is closed (410 Gone)" });
         continue;
+      }
+      if (!skipGrantCheck) {
+        const check = await gateway.grantActive(g);
+        if (!check.active) {
+          skipped.push({ grant_id: g.grantId, why: check.why! });
+          continue;
+        }
       }
       const allowedOffers = policy.events[type].offers ?? [];
       const event = outbox.newEvent({
@@ -163,42 +186,73 @@ export async function createSite(opts: SiteOptions) {
         offers: offers
           .filter((o) => allowedOffers.includes(o.action))
           .map((o) => {
-            const made = gateway.createOffer({ ...o, expires, sub, grantId: g.grantId });
-            return { offer_id: made.offer_id, action: o.action, args: o.args, display: o.display, expires };
+            const made = gateway.createOffer({ ...o, eventType: type, sub, grantId: g.grantId });
+            return { offer_id: made.offer_id, action: o.action, args: o.args, price: o.price, hold_until: made.hold_until, facts: o.facts, display: o.display };
           }),
       } as Omit<SiteEvent, "event_id" | "occurred_at">);
-      sent.push(await outbox.deliver(event, dir.agent_inbox));
+      events.push(event);
+      const d = await outbox.deliver(event, inbox);
+      if (d.gone) closedInboxes.add(inbox);
+      sent.push(d);
     }
-    return { sent, skipped };
+    return { sent, skipped, events };
   }
 
-  /** Operations cancels a flight: every passenger (or just `only`'s) gets `flight.disruption` with rebook offers. */
+  const HHMM = (iso: string) => iso.slice(11, 16);
+  const humanDuration = (ms: number) => {
+    const min = Math.round(ms / 60_000);
+    return [[Math.floor(min / 1440), "d"], [Math.floor((min % 1440) / 60), "h"], [min % 60, "m"]].filter(([n]) => n).map(([n, u]) => `${n}${u}`).join("") || "0m";
+  };
+  /** SPEC §11.2 offer to move `booking` from flight `was` to flight `to`: free, with machine-checkable facts. */
+  function rebookOffer(bookingId: string, was: Flight, to: Flight): OfferInput {
+    const later = Date.parse(to.departs_at) - Date.parse(was.departs_at);
+    const facts: OfferFacts = {
+      departs: to.departs_at,
+      arrives: to.arrives_at,
+      destination: to.to,
+      later_by: isoDuration(later),
+      original_departs: was.departs_at,
+      original_destination: was.to,
+    };
+    const when = to.date === was.date ? `departs ${HHMM(to.departs_at)}` : `tomorrow ${HHMM(to.departs_at)}, hotel voucher included`;
+    return {
+      action: "rebook",
+      args: { booking: bookingId, flight: to.id },
+      price: { amount: 0, currency: "USD" },
+      facts,
+      display: { summary: `Rebook on ${to.id} to ${to.to}, ${when} (${humanDuration(later)} later)` },
+    };
+  }
+
+  /**
+   * A disruption on one booking: `flight.disruption` with a rebook offer for each of `to`.
+   * Used directly for delays and diversions, and by `cancelFlight`.
+   */
+  async function disrupt(bookingId: string, e: { summary: string; to: string[]; ttlMs?: number }) {
+    const b = store.bookings.get(bookingId)!;
+    const was = FLIGHTS.find((x) => x.id === b.flight_id)!;
+    return publish(b.passenger, "flight.disruption", {
+      summary: e.summary,
+      ttlMs: e.ttlMs,
+      flight: was.id,
+      booking: b.id,
+      offers: e.to.map((id) => rebookOffer(b.id, was, FLIGHTS.find((x) => x.id === id)!)),
+    });
+  }
+
+  /**
+   * Operations cancels a flight: every passenger (or just `only`'s booking) gets `flight.disruption` with
+   * up to two free rebook offers: the next flight that day on the same route, and the first one the next day.
+   */
   async function cancelFlight(flightId: string, extra: { summary?: string; only?: string } = {}) {
     store.cancelled.add(flightId);
     const f = FLIGHTS.find((x) => x.id === flightId)!;
-    const alternatives = FLIGHTS.filter((x) => x.from === f.from && x.to === f.to && x.cabin === f.cabin && !store.cancelled.has(x.id));
+    const open = FLIGHTS.filter((x) => x.from === f.from && x.to === f.to && x.cabin === f.cabin && !store.cancelled.has(x.id) && x.departs_at > f.departs_at);
+    const alternatives = [open.find((x) => x.date === f.date), open.find((x) => x.date > f.date)].filter((x): x is Flight => !!x);
     const results = [];
     for (const b of store.bookings.values()) {
       if (b.flight_id !== flightId || b.status !== "confirmed" || (extra.only && b.id !== extra.only)) continue;
-      results.push(
-        await publish(b.passenger, "flight.disruption", {
-          summary: extra.summary ?? `${flightId} cancelled`,
-          flight: flightId,
-          booking: b.id,
-          offers: alternatives.map((alt) => ({
-            action: "rebook",
-            args: { booking: b.id, flight: alt.id },
-            display: {
-              summary:
-                alt.date === f.date
-                  ? `Rebook on ${alt.id}, departs ${alt.departs}`
-                  : `Rebook on ${alt.id} tomorrow ${alt.departs}, hotel voucher included`,
-              amount: 0,
-              currency: "USD",
-            },
-          })),
-        }),
-      );
+      results.push(await disrupt(b.id, { summary: extra.summary ?? `${flightId} cancelled`, to: alternatives.map((a) => a.id) }));
     }
     return results;
   }
@@ -215,13 +269,14 @@ export async function createSite(opts: SiteOptions) {
   app.get("/.well-known/oauth-protected-resource/mcp", (_req, res) => {
     res.json({
       resource: policy.connect.mcp,
-      authorization_servers: [...opts.externalIssuers, opts.origin],
+      // SPEC §10: members.issuer first, so an agent whose person is a member signs in there.
+      authorization_servers: [opts.origin, ...opts.externalIssuers],
       bearer_methods_supported: ["header"],
       resource_name: policy.site.name,
       authorization_details_types_supported: ["agent-policy"],
     });
   });
-  // SPEC §11.2: the key the site signs events with.
+  // SPEC §11.3: the key the site signs events with. Agents fetch it from the origin they hold the grant with.
   app.get(HTTP_MESSAGE_SIGNATURES_DIRECTORY, (_req, res) => {
     res.type("application/http-message-signatures-directory+json").send(JSON.stringify({ keys: [eventKey.publicJwk] }));
   });
@@ -255,5 +310,5 @@ export async function createSite(opts: SiteOptions) {
   // "Sign in with Example Air": the loyalty AS on the site's own origin (SPEC §10).
   app.use(opts.memberAuth);
 
-  return { app, policy, gateway, store, grants, publish, cancelFlight, eventKey };
+  return { app, policy, gateway, store, grants, closedInboxes, publish, disrupt, cancelFlight, eventKey, outbox };
 }
