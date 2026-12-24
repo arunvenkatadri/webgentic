@@ -27,6 +27,7 @@ export const FLIGHTS: Flight[] = [
   f("EA100", "SFO", "JFK", "2027-01-15", "08:30", "2027-01-15T16:55-05:00", "economy", 420),
   f("EA104", "SFO", "JFK", "2027-01-15", "14:10", "2027-01-15T22:40-05:00", "economy", 460),
   f("EA106", "SFO", "JFK", "2027-01-15", "15:30", "2027-01-15T23:55-05:00", "economy", 480),
+  f("EA108", "SFO", "JFK", "2027-01-15", "17:00", "2027-01-16T01:25-05:00", "economy", 500),
   f("EA120", "SFO", "EWR", "2027-01-15", "16:00", "2027-01-16T00:20-05:00", "economy", 440),
   f("EA210", "SFO", "JFK", "2027-01-16", "07:00", "2027-01-16T15:25-05:00", "economy", 390),
   f("EA200", "SFO", "LHR", "2027-01-15", "16:40", "2027-01-16T11:00+00:00", "economy", 1250),
@@ -156,7 +157,7 @@ interface Who {
 }
 
 export function createMcpServer(store: Store, media: { uri: string; index: () => unknown }) {
-  const server = new McpServer({ name: "example-air", version: "0.7.0" });
+  const server = new McpServer({ name: "example-air", version: "0.8.0" });
   const who = (extra: { authInfo?: { extra?: Record<string, unknown> } }) => (extra.authInfo?.extra ?? {}) as Who;
   const mine = (id: string, w: Who) => {
     const b = store.bookings.get(id);

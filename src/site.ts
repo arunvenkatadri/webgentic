@@ -13,6 +13,9 @@ import { Gateway, type Caller, type GrantSeen, type TrustedIssuer } from "./gate
 import { convert, createMcpServer, describe, FLIGHTS, quote, Store, type Flight } from "./mcp.ts";
 import { generateAgentKey, sha256Hex } from "./keys.ts";
 import { EventOutbox, type DeliveryResult, type SiteEvent } from "./events.ts";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { AGENTS_JSON_PATH, AGENTS_TXT_PATH, buildAgentsJson, renderAgentsTxt, type AgentsJson, type ToolInfo } from "./agents-txt.ts";
 
 const IMG_DIR = fileURLToPath(new URL("../public/img/", import.meta.url));
 
@@ -89,8 +92,10 @@ export interface SiteOptions {
   /** First event-delivery retry delay (doubles each time). */
   retryBaseMs?: number;
   onDeliveryAttempt?: ConstructorParameters<typeof EventOutbox>[0]["onAttempt"];
-  /** SPEC §3.2: how often, per IP address, an unverified request may make the gateway fetch a key directory. */
+  /** SPEC §3.2 (MAY): how often, per IP address, an unverified request may make the gateway fetch a key directory. */
   directoryFetchRate?: string;
+  /** SPEC §3.2: the least time between two fetches of one key directory (default 1000 ms). */
+  directoryRefetchMs?: number;
 }
 
 /** The path of the site's Client ID Metadata Document: its client_id at every AS (SPEC §5.5, §7). */
@@ -168,6 +173,7 @@ export async function createSite(opts: SiteOptions) {
     policy,
     issuers: [opts.origin, ...opts.externalIssuers].map((i) => trustedIssuer(i, client.post)),
     directoryFetchRate: opts.directoryFetchRate,
+    directoryRefetchMs: opts.directoryRefetchMs,
     clientId,
     quote,
     convert,
@@ -307,6 +313,21 @@ export async function createSite(opts: SiteOptions) {
     return results;
   }
 
+  /**
+   * SPEC §12: agents.txt and agents.json, generated from this policy and the MCP server's own tools/list,
+   * so they never disagree with agent-policy.json. `agentsTxtOverride` exists only for tests of what an
+   * agent does when a hand-written agents.txt disagrees (agent-policy.json wins).
+   */
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const toolServer = createMcpServer(store, media);
+  await toolServer.connect(serverSide);
+  const toolClient = new Client({ name: "agents-txt-generator", version: "1.0.0" });
+  await toolClient.connect(clientSide);
+  const tools = (await toolClient.listTools()).tools as ToolInfo[];
+  await toolClient.close();
+  const agentsJson = buildAgentsJson(policy, tools, { tokenEndpoint: `${opts.origin}/oauth/token` });
+  const agentsTxt = { json: agentsJson as AgentsJson, override: undefined as AgentsJson | undefined };
+
   const app = express();
   // Keep the raw body: the gateway checks it against the signed Content-Digest.
   app.use(express.json({ verify: (req, _res, buf) => ((req as any).rawBody = buf) }));
@@ -326,6 +347,13 @@ export async function createSite(opts: SiteOptions) {
   });
   app.get("/.well-known/agent-policy.json", (_req, res) => {
     res.json(policy);
+  });
+  // SPEC §12 (agents.txt §2.3 content types).
+  app.get(AGENTS_TXT_PATH, (_req, res) => {
+    res.type("text/plain; charset=utf-8").send(renderAgentsTxt(agentsTxt.override ?? agentsTxt.json));
+  });
+  app.get(AGENTS_JSON_PATH, (_req, res) => {
+    res.type("application/json; charset=utf-8").send(JSON.stringify(agentsTxt.override ?? agentsTxt.json, null, 2));
   });
   // RFC 9728 protected resource metadata for the MCP endpoint (SPEC §2, §3.3).
   app.get("/.well-known/oauth-protected-resource/mcp", (_req, res) => {
@@ -355,6 +383,7 @@ export async function createSite(opts: SiteOptions) {
   });
   app.post("/agent-policy/revoke", gateway.revokeHandler());
   app.get("/agent-policy/confirmations/:id", gateway.statusHandler());
+  app.delete("/agent-policy/confirmations/:id", gateway.cancelHandler()); // SPEC §5.2: the agent cancels
 
   // MCP over streamable HTTP, stateless: one server + transport per request, with the gateway in between.
   app.all("/mcp", gateway.middleware(), async (req, res) => {
@@ -372,5 +401,5 @@ export async function createSite(opts: SiteOptions) {
   // "Sign in with Example Air": the loyalty AS on the site's own origin (SPEC §10).
   app.use(opts.memberAuth);
 
-  return { app, policy, gateway, store, grants, closedInboxes, publish, disrupt, cancelFlight, eventKey, outbox, clientId, clientPost: client.post };
+  return { app, policy, gateway, store, grants, closedInboxes, publish, disrupt, cancelFlight, eventKey, outbox, clientId, clientPost: client.post, agentsTxt, tools };
 }

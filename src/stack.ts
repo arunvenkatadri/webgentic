@@ -27,7 +27,9 @@ async function listen(): Promise<{ server: Server; url: string }> {
   return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
-export interface StackOptions extends Partial<Pick<AuthServerOptions, "consent" | "approve">>, Pick<SiteOptions, "unsigned" | "retryBaseMs" | "onDeliveryAttempt" | "directoryFetchRate"> {}
+export interface StackOptions
+  extends Partial<Pick<AuthServerOptions, "consent" | "approve" | "rotateRefreshTokens">>,
+    Pick<SiteOptions, "unsigned" | "retryBaseMs" | "onDeliveryAttempt" | "directoryFetchRate" | "directoryRefetchMs"> {}
 
 export async function startStack(opts: StackOptions = {}) {
   const as = await listen();
@@ -36,9 +38,11 @@ export async function startStack(opts: StackOptions = {}) {
 
   const approve = opts.approve ?? (async () => true);
   const consent = opts.consent ?? true;
-  const acmeAuth = await createAuthServer({ issuer: as.url, name: "Acme ID", consent, approve, members: ACME_CLAIMS, program: "Example Air Miles" });
+  // SPEC §9: the site's client_id is an http loopback URL here, so both ASes are in local-development mode.
+  const local = { allowLoopbackHttpClientIds: true, rotateRefreshTokens: opts.rotateRefreshTokens };
+  const acmeAuth = await createAuthServer({ issuer: as.url, name: "Acme ID", consent, approve, members: ACME_CLAIMS, program: "Example Air Miles", ...local });
   const acme = express().use(acmeAuth);
-  const memberAuth = await createAuthServer({ issuer: site.url, name: "Example Air", consent, approve, members: MEMBERS, program: "Example Air Miles" });
+  const memberAuth = await createAuthServer({ issuer: site.url, name: "Example Air", consent, approve, members: MEMBERS, program: "Example Air Miles", ...local });
 
   const operatorKeys: JWK[] = [];
   const op = createOperatorApp(OPERATOR_ORIGIN, () => operatorKeys);
@@ -53,6 +57,7 @@ export async function startStack(opts: StackOptions = {}) {
     retryBaseMs: opts.retryBaseMs ?? 20,
     onDeliveryAttempt: opts.onDeliveryAttempt,
     directoryFetchRate: opts.directoryFetchRate,
+    directoryRefetchMs: opts.directoryRefetchMs,
   });
 
   as.server.on("request", acme);

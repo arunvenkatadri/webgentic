@@ -34,9 +34,10 @@ export interface Rule {
 }
 
 export interface AgentPolicy {
-  spec: "agent-policy/0.7";
+  spec: "agent-policy/0.8";
   site: { name: string; origin: string };
-  connect: { mcp: string; protected_resource_metadata: string };
+  /** `agents_txt`: the site's agents.txt, if it has one (SPEC §12). */
+  connect: { mcp: string; protected_resource_metadata: string; agents_txt?: string };
   identity: {
     agent: { accept: string[] };
     principal: { accept: string[]; binding: "agent-key" };
@@ -50,8 +51,12 @@ export interface AgentPolicy {
   actions: Record<string, Rule>;
   resources: Record<string, Rule>;
   members: { issuer: string; program: string; tiers: string[] };
-  /** SPEC §11: `offers` is the only place that says which actions an event's offers can lead to; `hold` is the default offer hold (ISO 8601). */
-  events: Record<string, { description: string; offers?: string[]; hold?: string }>;
+  /**
+   * SPEC §11: `offers` is the only place that says which actions an event's offers can lead to; `hold` is the
+   * default offer hold, and `min_decision` the least time left on a hold for an offer to go on a card (both
+   * ISO 8601; `min_decision` defaults to, and is never below, PT2M).
+   */
+  events: Record<string, { description: string; offers?: string[]; hold?: string; min_decision?: string }>;
   confirmation: { status: string };
   revoke: { endpoint: string };
   media: { index: string };
@@ -61,12 +66,13 @@ export interface AgentPolicy {
 export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy["defaults"]["unsigned"] } = {}): AgentPolicy {
   const usd = (amount: number) => ({ amount, currency: "USD", per: "transaction" as const });
   return {
-    spec: "agent-policy/0.7",
+    spec: "agent-policy/0.8",
     site: { name: "Example Air", origin },
 
     connect: {
       mcp: `${origin}/mcp`,
       protected_resource_metadata: `${origin}/.well-known/oauth-protected-resource/mcp`,
+      agents_txt: `${origin}/.well-known/agents.txt`,
     },
 
     identity: {
@@ -121,9 +127,9 @@ export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy[
     },
 
     events: {
-      "flight.disruption": { description: "Delay, cancellation or missed connection", offers: ["rebook"], hold: "PT30M" },
+      "flight.disruption": { description: "Delay, cancellation or missed connection", offers: ["rebook"], hold: "PT30M", min_decision: "PT3M" },
       "flight.gate_change": { description: "Gate or terminal changed" },
-      "upgrade.available": { description: "An upgrade cleared or is on offer", offers: ["request_upgrade"], hold: "PT2H" },
+      "upgrade.available": { description: "An upgrade cleared or is on offer", offers: ["request_upgrade"], hold: "PT2H", min_decision: "PT10M" },
     },
 
     confirmation: { status: `${origin}/agent-policy/confirmations/{id}` },
@@ -202,6 +208,19 @@ export function localDateIn(iso: string, reference: string): string {
   if (!off) throw new Error(`no UTC offset in ${reference}`);
   const minutes = off[0] === "Z" ? 0 : (off[1] === "-" ? -1 : 1) * (Number(off[2]) * 60 + Number(off[3]));
   return new Date(Date.parse(iso) + minutes * 60_000).toISOString().slice(0, 10);
+}
+
+/** SPEC §11.4: the floor (and default) for an event type's `min_decision`. */
+export const MIN_DECISION_FLOOR = "PT2M";
+
+/**
+ * SPEC §11.4: how long an offer of this event type must have left on its hold to go on a card: the type's
+ * `min_decision`, never less than PT2M (a lower or missing value is PT2M).
+ */
+export function minDecisionMs(policy: Pick<AgentPolicy, "events">, eventType: string): number {
+  const floor = durationMs(MIN_DECISION_FLOOR);
+  const set = policy.events[eventType]?.min_decision;
+  return Math.max(floor, set ? durationMs(set) : floor);
 }
 
 /** ISO 8601 duration (days, hours, minutes, seconds: what offers use) to milliseconds. */

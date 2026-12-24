@@ -3,7 +3,7 @@ Copyright 2026 Arun Venkatadri
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-SPEC.md is a draft proposal (agent-policy/0.7). It is published here so that people can review it
+SPEC.md is a draft proposal (agent-policy/0.8). It is published here so that people can review it
 and implement it; it is not a finished standard.
 
 The illustrations in public/img/ were drawn for this demo by an AI coding agent. They are released

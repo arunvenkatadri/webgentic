@@ -10,10 +10,14 @@
 //                            Each consent creates a new grant (`grant_id`, SPEC §7). With `offline_access`
 //                            (required when the agent asks for `events`, SPEC §3.4) it also issues a refresh
 //                            token bound to the agent key: `grant_type=refresh_token` needs a DPoP proof
-//                            (RFC 9449) signed by the key in `cnf.jkt`.
+//                            (RFC 9449) signed by the key in `cnf.jkt`. Not rotated by default (SPEC §3.4:
+//                            the key binding protects it); with `rotateRefreshTokens` each refresh returns a
+//                            new one, and the previous one keeps working until the new one is first used.
 // - POST /oauth/revoke     : RFC 7009. Revokes the token's whole grant (SPEC §7), refresh token included.
 // SPEC §5.5, §7: the next three need the site to authenticate as an OAuth client (private_key_jwt,
-// RFC 7523), with a Client ID Metadata Document as its client_id. Unknown callers get 401 invalid_client.
+// RFC 7523), with a Client ID Metadata Document as its client_id, which must be https (SPEC §5.5; an
+// http client_id on a loopback address only with `allowLoopbackHttpClientIds`, SPEC §9). Unknown callers
+// get 401 invalid_client.
 // - POST /oauth/introspect : RFC 7662, so sites can check a token (SPEC §7). Only for tokens whose `aud`
 //                            is on the client's origin.
 // - POST /oauth/grant-status : SPEC §7 grant status: is this grant still active, and what does it allow now?
@@ -100,6 +104,13 @@ export interface AuthServerOptions {
   program?: string;
   /** fetch for client metadata documents (SPEC §5.5, §7). */
   fetch?: typeof fetch;
+  /**
+   * SPEC §9 local development only: accept an http client_id whose host is a loopback address. A
+   * production AS refuses every http client_id (SPEC §5.5). Off by default.
+   */
+  allowLoopbackHttpClientIds?: boolean;
+  /** SPEC §3.4: rotate the refresh token on each refresh (allowed, not required, for key-bound ones). */
+  rotateRefreshTokens?: boolean;
 }
 
 /** Test and demo hooks: what the person can change at their AS without a new consent (SPEC §7, §11.1). */
@@ -120,6 +131,11 @@ interface Grant {
   revoked: boolean;
   /** SPEC §3.4: the refresh token, bound to `jkt`; lives as long as the grant. */
   refreshToken?: string;
+  /**
+   * SPEC §3.4 with rotation: the one it replaced, still accepted until `refreshToken` is first used, so an
+   * agent whose refresh response was lost can retry with the old one.
+   */
+  previousRefreshToken?: string;
 }
 
 const DPOP_MAX_AGE_S = 60;
@@ -151,6 +167,10 @@ export async function createAuthServer(opts: AuthServerOptions) {
       if (body?.client_assertion_type !== CLIENT_ASSERTION_TYPE) return undefined;
       const assertion = String(body.client_assertion ?? "");
       const clientId = String(decodeJwt(assertion).iss);
+      // SPEC §5.5: a client_id is an https URL. SPEC §9: http only on a loopback address, and only if allowed.
+      const u = new URL(clientId);
+      const loopback = u.hostname === "localhost" || u.hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(u.hostname);
+      if (u.protocol !== "https:" && !(u.protocol === "http:" && loopback && opts.allowLoopbackHttpClientIds)) return undefined;
       const doc = (await (await doFetch(clientId)).json()) as { client_id: string; jwks: { keys: JWK[] } };
       if (doc.client_id !== clientId) return undefined;
       const { payload } = await jwtVerify(assertion, createLocalJWKSet(doc.jwks as any), { issuer: clientId, subject: clientId, audience: opts.issuer, maxTokenAge: "120s" });
@@ -241,7 +261,8 @@ export async function createAuthServer(opts: AuthServerOptions) {
     const { user, resource, authorization_details, agent, offline_access, grant_type, refresh_token } = req.body ?? {};
     if (grant_type === "refresh_token") {
       // SPEC §3.4: the refresh token is bound to the agent key, so a stolen one is useless without it.
-      const g = [...grants.values()].find((x) => x.refreshToken && x.refreshToken === String(refresh_token ?? ""));
+      const presented = String(refresh_token ?? "");
+      const g = [...grants.values()].find((x) => (x.refreshToken && x.refreshToken === presented) || (x.previousRefreshToken && x.previousRefreshToken === presented));
       if (!g || g.revoked) {
         res.status(400).json({ error: "invalid_grant", error_description: "the grant is unknown or revoked" });
         return;
@@ -250,6 +271,13 @@ export async function createAuthServer(opts: AuthServerOptions) {
       if (why) {
         res.status(400).json({ error: "invalid_dpop_proof", error_description: why });
         return;
+      }
+      // SPEC §3.4 rotation (optional): the new one replaces the presented one; the previous one keeps working
+      // until the new one is first used, so a lost response can be retried. Using the new one retires the old.
+      if (opts.rotateRefreshTokens) {
+        if (presented === g.refreshToken) g.previousRefreshToken = undefined;
+        g.previousRefreshToken = g.previousRefreshToken ?? presented;
+        g.refreshToken = `rt_${randomUUID()}`;
       }
       res.json({ access_token: await mint(g), token_type: "Bearer", expires_in: 900, grant_id: g.id, refresh_token: g.refreshToken });
       return;
@@ -292,7 +320,8 @@ export async function createAuthServer(opts: AuthServerOptions) {
   // RFC 7009. Anyone holding the token may revoke it: presenting it can only remove access.
   // SPEC §7: revocation applies to the grant, so every token from it stops working.
   app.post("/oauth/revoke", (req, res) => {
-    const byRefresh = [...grants.values()].find((x) => x.refreshToken && x.refreshToken === String(req.body?.token ?? ""));
+    const t = String(req.body?.token ?? "");
+    const byRefresh = [...grants.values()].find((x) => (x.refreshToken && x.refreshToken === t) || (x.previousRefreshToken && x.previousRefreshToken === t));
     if (byRefresh) {
       byRefresh.revoked = true;
       res.status(200).end();

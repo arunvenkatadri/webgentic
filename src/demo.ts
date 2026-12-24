@@ -1,14 +1,17 @@
 // npm run demo [-- --confirm=auto|prompt] [-- --consent=yes|no]
 //
-// An airline day with Agent Policy (agent-policy/0.7) at Example Air, printing each step:
+// An airline day with Agent Policy (agent-policy/0.8) at Example Air, printing each step:
 //   Alice, a gold Example Air Miles member, has her agent book a flight and change her seat with no prompt.
 //   Example Air then reaches her agent at the private inbox it made for this grant: a cancellation whose
 //   offers go to her (she picks one on Example Air's card: one touch), a second one her own conditions let
-//   the agent accept alone, a diversion outside those conditions (back to her), a paid upgrade the site
+//   the agent accept alone, a diversion outside those conditions (back to her), a delay inside her old rule
+//   after she has turned automatic rebooking off at her AS (the site checks her current rules, so it goes
+//   to her), a paid upgrade the site
 //   refuses to let the agent accept alone, and a free upgrade that arrives after her access token has
 //   expired (the site checks the grant, not the token; the agent refreshes with its key-bound refresh token
 //   and accepts). Carol is not a member, and her agent is
 //   refused an upgrade. Alice disconnects: the grant is revoked and the inbox closes, so the site stops.
+//   A second agent finds the policy through the site's agents.txt; the compromised key revokes itself.
 import { createInterface } from "node:readline/promises";
 import { createHash } from "node:crypto";
 import { decodeJwt, decodeProtectedHeader } from "jose";
@@ -59,7 +62,7 @@ function tell(ev: SiteEvent, offers: EventOffer[], whyNot: Record<string, string
 function siteRecord(o: Offer | undefined) {
   if (!o?.accepted) return site(`offer ${o?.offer_id}: not accepted`);
   const a = o.accepted;
-  site(`records ${o.offer_id} accepted ${a.how === "person" ? `by the person, proof jti ${a.proof_jti.slice(0, 8)}…` : `automatically under the token's auto_accept ${JSON.stringify(a.conditions)}`}`);
+  site(`records ${o.offer_id} accepted ${a.how === "person" ? `by the person, proof jti ${a.proof_jti.slice(0, 8)}…` : `automatically under her current auto_accept (grant status) ${JSON.stringify(a.conditions)}`}`);
 }
 
 async function ask(question: string, auto: boolean, autoText: string): Promise<boolean> {
@@ -162,8 +165,24 @@ async function main() {
       info(`  ${name.padEnd(16)} effect=${rule.effect.padEnd(6)} ${extras.join(" ")}`);
     }
     info(`members: ${policy.members.program} (${policy.members.tiers.join("/")}), issued by ${policy.members.issuer}`);
-    info(`events: ${Object.entries(policy.events).map(([t, e]) => `${t}${e.offers ? ` (offers ${e.offers}, held ${e.hold})` : ""}`).join(", ")}`);
+    info(`events: ${Object.entries(policy.events).map(([t, e]) => `${t}${e.offers ? ` (offers ${e.offers}, held ${e.hold}, min_decision ${e.min_decision})` : ""}`).join(", ")}`);
     info(`authorization servers: ${agent.authServers.map((a) => `${a.service_name} ${a.issuer}`).join(", ")} (members.issuer listed first)`);
+
+    step("Another agent knows only agents.txt: it follows the Agent-Policy pointer there");
+    const txtKey = await generateAgentKey();
+    stack.publishKey(txtKey.publicJwk);
+    const txtAgent = new Agent(stack.operatorUrl, txtKey);
+    const found = await txtAgent.discoverFromAgentsTxt(stack.siteUrl);
+    const txt = await (await fetch(`${stack.siteUrl}/.well-known/agents.txt`)).text();
+    info(`GET /.well-known/agents.txt (${txt.split("\n").length} lines, also /.well-known/agents.json): ${found.doc.capabilities.length} Capability blocks, Protocol: MCP, Endpoint ${found.doc.capabilities[0].endpoint}`);
+    const blocks = txt.split("\n\n");
+    const excerpt = [...blocks[1].split("\n").filter((l) => l.startsWith("Agent-Policy")), ...blocks.find((b) => b.startsWith("Capability: book-flight"))!.split("\n"), ...blocks.find((b) => b.startsWith("Agent: *"))!.trim().split("\n")];
+    for (const l of excerpt) info(`${c.dim}   ${l}${c.reset}`);
+    info(`Agent-Policy: ${found.pointer} (same origin, so followed); the policy's connect.agents_txt links back`);
+    await txtAgent.connect();
+    const rec = await txtAgent.reconcileAgentsTxt();
+    ok(`same policy (${found.policy.spec}); agents.txt and agent-policy.json agree on every action (${rec.conflicts.length} conflicts). agents.txt has no signatures, delegation, confirmation, spending limits or events: those come from agent-policy.json, which wins`);
+    await txtAgent.close();
 
     step("Connect to MCP (one Web Bot Auth signature on every request)");
     await agent.connect();
@@ -319,8 +338,26 @@ async function main() {
     pickScript = { pick: () => undefined, text: "says no on the card: she needs JFK, and will wait" };
     await stack.site.disrupt(booking.id, { summary: "EA106 delayed 4 hours: ground stop at JFK", to: ["EA120"] });
     await agent.idle();
-    const now = await agent.readResource(`bookings://${booking.id}`);
+    let now = await agent.readResource(`bookings://${booking.id}`);
     ok(`resources/read bookings://${booking.id}: ${now.flight_id}, seat ${now.seat}, ${now.cabin}, ${now.status}`);
+
+    step("Alice turns off automatic rebooking at Example Air. EA106 is then delayed: EA108 is inside her old rule, but it goes to her");
+    person(`at her Example Air account: "stop rebooking me without asking" (her token, issued earlier, still has the rule)`);
+    stack.authControls.member.setEvents(agent.grantId!, {
+      "flight.disruption": {},
+      "flight.gate_change": {},
+      "upgrade.available": { auto_accept: { request_upgrade: { max_price: 0 } } },
+    });
+    agent.onRefresh = (why) => info(`[agent] ${why}`);
+    pickScript = { pick: (offers) => offers[0], text: "picks EA108 herself" };
+    approvalsSeen = 0;
+    await stack.site.disrupt(booking.id, { summary: "EA106 delayed 2 hours: crew rest", to: ["EA108"] });
+    await agent.idle();
+    agent.onRefresh = undefined;
+    const ea108 = [...stack.site.gateway.offers.values()].find((o) => o.args.flight === "EA108")!;
+    info(`her old rule held for EA108 (same day, JFK, 1h30m later, free); the site asked her AS for her rules as they are now (grant status), not the token's copy, so it went to her (${approvalsSeen} card)`);
+    siteRecord(ea108);
+    now = await agent.readResource(`bookings://${booking.id}`);
 
     step("upgrade.available: premium for $150. Alice's upgrade rule is free-only; this time her agent leaves the check to the site");
     agent.localAutoCheck = false;
@@ -428,11 +465,13 @@ async function main() {
     const again = await agent.call("search_flights", { from: "SFO", to: "JFK" });
     ok(`search works (${again.length} flights; EA100 and EA104 are cancelled): revocation removed Alice's grant, not the agent's identity`);
 
-    step("Key compromise: the operator removes the key from its Web Bot Auth directory");
+    step("Key compromise: the operator removes the key from its directory, and has the key revoke itself at Example Air");
     stack.unpublishKey(key.jkt);
-    info("sites may cache the directory for its max-age (60 s here); once that has passed (the demo skips ahead):");
-    stack.site.gateway.expireDirectoryCache();
+    info("Example Air may keep its cached copy of the directory for its max-age (60 s here), so the key revokes itself there:");
+    const kr = await agent.revokeKeyAtSite();
+    ok(`POST ${policy.revoke.endpoint} {"key": "${key.jkt.slice(0, 8)}…"}, signed by that key, no token → ${kr.status}`);
     await expectRefusal(() => agent.call("search_flights", { from: "SFO", to: "JFK" }));
+    info("refused at once, without waiting for the cache to expire; only a key can revoke itself"); 
   } catch (e) {
     if (e instanceof PolicyRefused) refused(e);
     else console.log(`   ${c.red}✘ ${(e as Error).message}${c.reset}`);

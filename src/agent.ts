@@ -7,7 +7,7 @@
 // site's signature, de-duplicates by `event_id`, and acts only on the structured offers, never on the
 // event text. By default every offer goes to the person, on the site's own confirmation card, where picking
 // an offer is the approval (one touch); it accepts on its own only when the person's `auto_accept`
-// conditions hold (and the gateway checks them again).
+// conditions hold (and the gateway checks them again, against the person's rules as they are now).
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -23,6 +23,7 @@ import { ACCEPT_HEADER, CONFIRMATION_HEADER, OFFER_HEADER, OPTIONAL_COMPONENTS, 
 import { verifyEvent, type EventOffer, type SiteEvent } from "./events.ts";
 import { tokenClock } from "./clock.ts";
 import type { InboxHandler, Inboxes } from "./operator.ts";
+import { AGENTS_TXT_PATH, parseAgentsTxt, policyPointer, reconcile, type AgentsJson, type ToolInfo } from "./agents-txt.ts";
 
 /** What the agent asks the AS for: like `authorization_details`, but the agent fills in each `inbox`. */
 export interface GrantRequest {
@@ -53,7 +54,7 @@ export class PolicyRefused extends Error {
 
 export interface ConfirmationStatus {
   id: string;
-  status: "pending" | "approved" | "denied" | "expired";
+  status: "pending" | "approved" | "denied" | "expired" | "cancelled";
   proof?: string;
   /** SPEC §5.2: for a card with choices, the offer the person picked. */
   offer_id?: string;
@@ -120,6 +121,8 @@ export class Agent implements InboxHandler {
   signatureLifetime = 60;
   /** Our clock's error in seconds (tests use it to check the §3.2 clock skew allowance). */
   clockOffset = 0;
+  /** SPEC §3.2: wait out a short `rate_limited` (a key directory fetched under a second ago) and send once more. */
+  retryShortRateLimits = true;
   /** SPEC §11.4: told when the person's `auto_accept` conditions do not cover the offers (the default). */
   onAsk?: OnAsk;
   /** `ask` (default): put offers to the person on the site's card. `hold`: do nothing with them (tests accept by hand). */
@@ -146,7 +149,7 @@ export class Agent implements InboxHandler {
    * fetch() that signs the request: one Web Bot Auth signature (SPEC §3.2). With a person's token it also
    * covers @method, @target-uri, content-digest, authorization, and the confirmation/offer headers.
    */
-  signedFetch = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
+  signedFetch = async (input: string | URL | Request, init: RequestInit = {}, retried = false): Promise<Response> => {
     const url = new URL(input instanceof Request ? input.url : input);
     const method = init.method ?? "GET";
     const headers = new Headers(init.headers);
@@ -176,14 +179,21 @@ export class Agent implements InboxHandler {
     const res = await this.fetchImpl(url, { ...init, method, headers });
     if ((res.status === 401 || res.status === 429) && res.headers.get("content-type")?.includes("json")) {
       const json = await res.clone().json().catch(() => undefined);
-      if (json?.agent_policy_refusal) throw new PolicyRefused(json.agent_policy_refusal, "http", res.status);
+      const r = json?.agent_policy_refusal as RefusalBody | undefined;
+      // SPEC §3.2: a new key the site's cached directory doesn't list yet waits at most a second for the
+      // next fetch. Wait as told and send once more (a new signature and nonce).
+      if (r?.reason === "rate_limited" && !retried && this.retryShortRateLimits && typeof r.retry_after === "number" && r.retry_after <= 2) {
+        await new Promise((ok) => setTimeout(ok, (r.retry_after as number) * 1000));
+        return this.signedFetch(input, init, true);
+      }
+      if (r) throw new PolicyRefused(r, "http", res.status);
     }
     return res;
   };
 
   /** SPEC §2: the policy file, then RFC 9728 protected resource metadata, then each AS's RFC 8414 metadata. */
-  async discover(origin: string): Promise<AgentPolicy> {
-    this.policy = (await (await fetch(new URL("/.well-known/agent-policy.json", origin))).json()) as AgentPolicy;
+  async discover(origin: string, policyUrl: string = new URL("/.well-known/agent-policy.json", origin).href): Promise<AgentPolicy> {
+    this.policy = (await (await fetch(policyUrl)).json()) as AgentPolicy;
     const prm = (await (await fetch(this.policy.connect.protected_resource_metadata)).json()) as { authorization_servers: string[] };
     this.authServers = await Promise.all(
       prm.authorization_servers.map(async (iss) => (await fetch(new URL("/.well-known/oauth-authorization-server", iss))).json() as Promise<AuthServerMetadata>),
@@ -191,8 +201,31 @@ export class Agent implements InboxHandler {
     return this.policy;
   }
 
+  /** The site's agents.txt, if the agent found the policy through it (SPEC §12). */
+  agentsTxt?: AgentsJson;
+
+  /**
+   * SPEC §12: start from the site's agents.txt. Follow its `Agent-Policy` pointer (only on the same
+   * origin), then discover as usual. From then on agent-policy.json is what counts.
+   */
+  async discoverFromAgentsTxt(origin: string) {
+    const url = new URL(AGENTS_TXT_PATH, origin).href;
+    const doc = parseAgentsTxt(await (await fetch(url)).text());
+    const pointer = policyPointer(doc, url);
+    if (!pointer) throw new Error(`${url} has no Agent-Policy pointer on its own origin`);
+    this.agentsTxt = doc;
+    await this.discover(origin, pointer);
+    return { doc, pointer, policy: this.policy! };
+  }
+
+  /** SPEC §12: compare agents.txt with agent-policy.json and the MCP tools: what to use, and what disagrees. */
+  async reconcileAgentsTxt() {
+    if (!this.agentsTxt) throw new Error("no agents.txt read");
+    return reconcile(this.policy!, (await this.listTools()) as ToolInfo[], this.agentsTxt);
+  }
+
   async connect() {
-    this.client = new Client({ name: "demo-agent", version: "0.7.0" });
+    this.client = new Client({ name: "demo-agent", version: "0.8.0" });
     await this.client.connect(new StreamableHTTPClientTransport(new URL(this.policy!.connect.mcp), { fetch: this.signedFetch }));
     return this.client;
   }
@@ -255,6 +288,15 @@ export class Agent implements InboxHandler {
       if (status.status !== "pending" || Date.now() > deadline) return status;
       await new Promise((r) => setTimeout(r, intervalMs));
     }
+  }
+
+  /**
+   * SPEC §5.2: DELETE status_url: the agent no longer needs the confirmation (it releases the spend it held,
+   * and any proof stops working).
+   */
+  async cancelConfirmation(statusUrl: string) {
+    const res = await this.signedFetch(statusUrl, { method: "DELETE" });
+    return { status: res.status, body: (await res.json()) as { id?: string; status: string; error?: string } };
   }
 
   /**
@@ -326,10 +368,25 @@ export class Agent implements InboxHandler {
       headers: { "content-type": "application/json", dpop: await this.dpopProof(as.token_endpoint, opts.proofKey ?? this.key) },
       body: JSON.stringify({ grant_type: "refresh_token", refresh_token: this.refresh }),
     });
-    const body = (await res.json()) as { access_token?: string; error?: string; error_description?: string };
+    const body = (await res.json()) as { access_token?: string; refresh_token?: string; error?: string; error_description?: string };
     if (!body.access_token) throw new Error(`refresh failed: ${body.error} ${body.error_description ?? ""}`);
     this.token = body.access_token;
+    if (body.refresh_token) this.refresh = body.refresh_token; // SPEC §3.4: the AS may rotate it
     return this.token;
+  }
+
+  /**
+   * The person changed their rules at the AS (SPEC §7): get a new token from the grant and keep its
+   * `authorization_details` as this agent's copy, so its own checks match what the site checks.
+   */
+  async syncGrant() {
+    const token = await this.refreshToken();
+    const d = ((decodeJwt(token).authorization_details as AgentPolicyDetails[] | undefined) ?? []).find((x) => x.type === "agent-policy");
+    if (d) {
+      const { type: _t, ...rest } = d;
+      this.details = rest;
+    }
+    return this.details;
   }
 
   /** RFC 9449 DPoP proof for POST `url`, signed by `key`, with the public key in the header. */
@@ -340,6 +397,21 @@ export class Agent implements InboxHandler {
       .setIssuedAt()
       .setJti(randomUUID())
       .sign(await importJWK(key.privateJwk, "EdDSA"));
+  }
+
+  /**
+   * SPEC §7 key compromise: the key revokes itself at this site. POST revoke.endpoint with no token and
+   * `{ "key": "<keyid>" }`, signed by that key. The site refuses it at once from then on.
+   */
+  async revokeKeyAtSite() {
+    const token = this.token;
+    this.token = undefined;
+    try {
+      const res = await this.signedFetch(this.policy!.revoke.endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ key: this.key.jkt }) });
+      return { status: res.status, body: (await res.json()) as { revoked?: { key: string } } };
+    } finally {
+      this.token = token;
+    }
   }
 
   /** SPEC §7 site endpoint: POST revoke.endpoint with the bound token, signed under §3.2. */
@@ -419,6 +491,7 @@ export class Agent implements InboxHandler {
     const whyNot: Record<string, string[]> = Object.fromEntries(offers.map((o) => [o.offer_id, autoAcceptFailures(rules[o.action], o)]));
     const pick = offers.find((o) => rules[o.action] && (!this.localAutoCheck || whyNot[o.offer_id].length === 0));
     let autoRefusal: RefusalBody | undefined;
+    let staleRules = false;
     if (pick) {
       try {
         this.offer = pick.offer_id;
@@ -433,6 +506,9 @@ export class Agent implements InboxHandler {
           return;
         }
         autoRefusal = err.body; // the gateway said no: put it to the person, as by default
+        // Our copy of her rules said yes, the site's check of her current rules (grant status) said no: she
+        // changed them at her AS. After telling her, refresh so our copy matches.
+        staleRules = this.localAutoCheck && whyNot[pick.offer_id].length === 0 && err.body.checked_against === "grant_status";
         whyNot[pick.offer_id] = [err.body.detail];
       }
     }
@@ -446,6 +522,12 @@ export class Agent implements InboxHandler {
     // event, the person picks one on it (the site's push, or the link), and that pick is the approval. The
     // status says which offer was picked, and the proof is bound to it.
     this.onAsk?.(ev, offers, whyNot, autoRefusal);
+    if (staleRules) {
+      await this.syncGrant().then(
+        () => this.onRefresh?.("its copy of her rules was out of date; refreshed the token, which carries her rules as they are now"),
+        () => {},
+      );
+    }
     let chosen: EventOffer | undefined = offers[0];
     try {
       let proof: string | undefined;

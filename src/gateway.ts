@@ -15,6 +15,8 @@
 //   (e) rate     §4.2       signed per agent key, with a person per (person, key).
 //   (f) revoked? §7         this site's own list first, then introspection at the AS. A grant revoked at
 //                           either is `agent_revoked` (in-band, from `permit`).
+// Key directories (§3.2) are cached for their max-age and fetched at most once a second per directory,
+// whatever the keyid or address; a key that revoked itself at this site (§7) is refused before any fetch.
 // Per JSON-RPC message (`guard`; refusals are MCP tool results or JSON-RPC errors -32040, SPEC §6):
 //   (g) permit   §4         lifecycle always passes; tools/call against `actions`, resources/read against
 //                           `resources`, the rest against `methods`; precedence §4.2: members §10, the
@@ -22,7 +24,8 @@
 //                           proof, or automatic within `auto_accept`) or confirmation proof (§5.3), before
 //                           limits (§4.3); then a new confirmation (§5) if one is needed. An offer's
 //                           confirmation lists every open offer from its event, and the person's pick on
-//                           the card is the approval (§11.4).
+//                           the card is the approval (§11.4). An automatic acceptance is checked against
+//                           the person's rules as they are now (grant status, §7), not the token's copy.
 import type { Request, Response, NextFunction } from "express";
 import { generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import { SignJWT, calculateJwkThumbprint, decodeJwt, jwtVerify, type JWK, type JWTVerifyGetKey } from "jose";
@@ -30,7 +33,7 @@ import { verify as verifyWebBotAuth, HTTP_MESSAGE_SIGNATURES_DIRECTORY, type Req
 import { verifierFromJWK } from "web-bot-auth/crypto";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { autoAcceptFailures, durationMs, isLifecycle, matchResource, parseRate, type AgentPolicy, type Confirm, type Limit, type OfferFacts, type Rule } from "./policy.ts";
+import { autoAcceptFailures, durationMs, isLifecycle, matchResource, minDecisionMs, parseRate, type AgentPolicy, type Confirm, type Limit, type OfferFacts, type Rule } from "./policy.ts";
 import { argsHash, contentDigest } from "./keys.ts";
 import { tokenClock } from "./clock.ts";
 import type { AgentPolicyDetails, ConfirmRequest, DisplayCard, DisplayChoice, EventSubscription, Membership } from "./auth-server.ts";
@@ -141,7 +144,9 @@ export interface GatewayOptions {
   onGrant?: (g: GrantSeen) => void;
   /** The site's client_id at every AS (its Client ID Metadata Document URL, SPEC §5.5). */
   clientId?: string;
-  /** SPEC §3.2: per IP address, how often a request may make the gateway fetch a key directory (default 600/min). */
+  /** SPEC §3.2: the least time between two fetches of one key directory, whatever the keyid or address (default 1000 ms). */
+  directoryRefetchMs?: number;
+  /** SPEC §3.2 (MAY): also limit, per IP address, how often a request may make the gateway fetch a key directory. Off by default. */
   directoryFetchRate?: string;
 }
 
@@ -185,8 +190,10 @@ interface Confirmation {
   argsHash: string;
   authReqId: string;
   expires: number;
-  status: "pending" | "approved" | "denied" | "expired";
+  status: "pending" | "approved" | "denied" | "expired" | "cancelled";
   proof?: string;
+  /** Its proof has been used (SPEC §5.4: single use). */
+  used?: boolean;
   display: DisplayCard;
   /** Set when the person is being asked about an event's offers (SPEC §11.4): the event, and the offers on the card. */
   eventId?: string;
@@ -200,7 +207,7 @@ interface Confirmation {
 /** SPEC §11.2 offer, as the site keeps it. */
 export interface Offer {
   offer_id: string;
-  /** The event type it was made in: picks the token's `auto_accept` entry (SPEC §11.4). */
+  /** The event type it was made in: picks the person's `auto_accept` entry and `min_decision` (SPEC §11.4). */
   eventType: string;
   /** The event it was made in: its offers go on one card (SPEC §11.4). */
   eventId: string;
@@ -224,8 +231,8 @@ type Signed = Caller & { jkt: string; agent: string };
 const DAY_MS = 86_400_000;
 /** SPEC §3.2: how long a fetched key directory is kept (the operator's max-age; the demo operator sends 60). */
 const DIRECTORY_MAX_AGE_MS = 60_000;
-/** SPEC §11.4: an offer goes on a card only with at least this long left on its hold. */
-export const MIN_HOLD_LEFT_MS = 120_000;
+/** SPEC §3.2: at most one fetch of a given key directory per this long. */
+export const DIRECTORY_REFETCH_MS = 1_000;
 const PROOF_TTL_S = 300;
 const CONFIRMATION_TTL_MS = 120_000;
 const PROOF_TYP = "agent-policy-confirmation+jwt";
@@ -245,8 +252,12 @@ export class Gateway {
   private reservations = new Map<string, { key: string; amount: number; until: number }[]>();
   /** SPEC §3.2: fetched key directories, by URL. */
   private directories = new Map<string, { keys: JWK[]; until: number }>();
-  private directoryFetches = new Map<string, number[]>(); // ip -> fetch times
+  private directoryFetches = new Map<string, number[]>(); // ip -> fetch times (optional per-IP budget)
+  private lastDirectoryFetch = new Map<string, number>(); // directory URL -> last fetch (SPEC §3.2)
+  /** SPEC §7: keys that revoked themselves at this site, by keyid. Refused before any directory fetch. */
+  readonly revokedKeys = new Set<string>();
   private directoryRate;
+  private refetchMs: number;
   private rates;
   private proofKey: { privateKey: KeyObject; publicKey: KeyObject };
   private issuers: Map<string, TrustedIssuer>;
@@ -257,7 +268,8 @@ export class Gateway {
       anonymous: parseRate(opts.policy.defaults.rate.anonymous),
       with_principal: parseRate(opts.policy.defaults.rate.with_principal),
     };
-    this.directoryRate = parseRate(opts.directoryFetchRate ?? "600/min");
+    this.directoryRate = opts.directoryFetchRate ? parseRate(opts.directoryFetchRate) : undefined;
+    this.refetchMs = opts.directoryRefetchMs ?? DIRECTORY_REFETCH_MS;
     this.proofKey = generateKeyPairSync("ed25519");
     this.issuers = new Map(opts.issuers.map((i) => [i.issuer, i]));
   }
@@ -338,8 +350,10 @@ export class Gateway {
   /**
    * The key that signed: look `keyid` up in the directory named by Signature-Agent (SPEC §3.2). Directories
    * are cached for their max-age. A request whose key is not in the cached copy (or with no cached copy)
-   * makes the gateway fetch the directory, which costs a network call before anything is verified, so
-   * those fetches are counted per IP address and refused over `directoryFetchRate`.
+   * makes the gateway fetch the directory, which costs a network call before anything is verified, so one
+   * directory is fetched at most once per `directoryRefetchMs`, whatever the keyid or address: a flood of
+   * made-up keyids costs the site one fetch a second, and an operator's honest new keys (published before
+   * use) wait at most that long. Optionally, fetches are also counted per IP address.
    */
   private async resolveKey(agentUri: string | undefined, keyid: string | undefined, ip: string, onRate: (r: Refusal) => void) {
     if (!agentUri || !keyid) throw new Error("signature needs a keyid and a Signature-Agent");
@@ -348,19 +362,31 @@ export class Gateway {
       for (const key of keys) if ((await calculateJwkThumbprint(key, "sha256")) === keyid) return key;
       return undefined;
     };
+    // SPEC §7: a key that revoked itself here is refused at once, without a fetch.
+    if (this.revokedKeys.has(keyid)) throw new Error(`key ${keyid} was revoked at this site by its holder (§7)`);
     const cached = this.directories.get(dirUrl);
     let key = cached && cached.until > Date.now() ? await find(cached.keys) : undefined;
     if (!key) {
       const now = Date.now();
-      const recent = (this.directoryFetches.get(ip) ?? []).filter((t) => t > now - this.directoryRate.windowMs);
-      if (recent.length >= this.directoryRate.count) {
-        const retryAfter = Math.max(1, Math.ceil((recent[0] + this.directoryRate.windowMs - now) / 1000));
-        const r = new Refusal("rate_limited", "too many key directory fetches from this address (§3.2)", { retry_after: retryAfter }, { "Retry-After": String(retryAfter) });
+      const limited = (detail: string, retryAfter: number) => {
+        const r = new Refusal("rate_limited", detail, { retry_after: retryAfter }, { "Retry-After": String(retryAfter) });
         onRate(r);
-        throw r;
+        return r;
+      };
+      // SPEC §3.2: per directory, whatever the keyid or address.
+      const last = this.lastDirectoryFetch.get(dirUrl);
+      if (last !== undefined && now - last < this.refetchMs) {
+        throw limited(`${agentUri}'s key directory was fetched less than ${this.refetchMs / 1000} s ago and does not list this key; retry (§3.2)`, Math.max(1, Math.ceil((last + this.refetchMs - now) / 1000)));
       }
-      recent.push(now);
-      this.directoryFetches.set(ip, recent);
+      if (this.directoryRate) {
+        const recent = (this.directoryFetches.get(ip) ?? []).filter((t) => t > now - this.directoryRate!.windowMs);
+        if (recent.length >= this.directoryRate.count) {
+          throw limited("too many key directory fetches from this address (§3.2)", Math.max(1, Math.ceil((recent[0] + this.directoryRate.windowMs - now) / 1000)));
+        }
+        recent.push(now);
+        this.directoryFetches.set(ip, recent);
+      }
+      this.lastDirectoryFetch.set(dirUrl, now);
       const dir = await (this.opts.fetchDirectory ?? defaultFetchDirectory)(dirUrl);
       this.directories.set(dirUrl, { keys: dir.keys, until: now + DIRECTORY_MAX_AGE_MS });
       key = await find(dir.keys);
@@ -372,6 +398,7 @@ export class Gateway {
   /** Demo and test hook: the cached key directories' max-age has passed (SPEC §7 key compromise). */
   expireDirectoryCache() {
     this.directories.clear();
+    this.lastDirectoryFetch.clear();
   }
 
   /**
@@ -379,15 +406,16 @@ export class Gateway {
    * only checks plain Web Bot Auth would accept every request the demo agent sends; a site that honours
    * tokens adds `requiredComponents`, `nonce` and the 60 s rule.
    */
-  private async verifySignature(req: Request, hasToken: boolean): Promise<{ agent: string; jkt: string }> {
-    this.checkDigest(req, hasToken);
-    const required = hasToken ? [...TOKEN_COMPONENTS, ...OPTIONAL_COMPONENTS.filter((h) => req.get(h))] : [];
+  private async verifySignature(req: Request, hasToken: boolean, selfRevocation = false): Promise<{ agent: string; jkt: string }> {
+    this.checkDigest(req, hasToken || selfRevocation);
+    // SPEC §7: a key's revocation of itself must cover its body and carry a nonce, like a request with a token.
+    const required = hasToken ? [...TOKEN_COMPONENTS, ...OPTIONAL_COMPONENTS.filter((h) => req.get(h))] : selfRevocation ? ["content-digest"] : [];
     let rateRefusal: Refusal | undefined;
     try {
       const v = await verifyWebBotAuth(this.descriptor(req), {
         algorithms: ["ed25519"],
         requiredComponents: required,
-        requiredParameters: hasToken ? ["nonce"] : [],
+        requiredParameters: hasToken || selfRevocation ? ["nonce"] : [],
         clockSkew: CLOCK_SKEW_S,
         resolver: (c) => this.resolveKey(c.signatureAgent?.uri, c.keyid, req.ip ?? "unknown", (r) => (rateRefusal = r)),
       });
@@ -623,7 +651,7 @@ export class Gateway {
     // and limits are checked with the event's other offers when the card is drawn (SPEC §11.4).
     const startsCard = !!caller.offer && caller.accept === undefined && !caller.proof;
     const offer = caller.offer ? this.checkOffer(caller.offer, name, args, p, { holdLater: startsCard }) : undefined;
-    const auto = offer && caller.accept !== undefined ? this.checkAutoAccept(offer, caller.accept, p) : undefined;
+    const auto = offer && caller.accept !== undefined ? await this.checkAutoAccept(offer, caller.accept, p, c) : undefined;
     // By default every offer goes to the person: a person-approved acceptance needs a proof, whatever the
     // action's `confirm` or the member's tier. An automatic one needs none: the conditions were checked.
     const needsConfirm = offer ? !auto : eff.confirm === "principal";
@@ -687,15 +715,33 @@ export class Gateway {
   }
 
   /**
-   * SPEC §11.4 automatic acceptance: the token's `auto_accept` for the offer's event type must name this
-   * action, every condition must hold against the offer's facts, and the price must be 0. Returns the
-   * conditions that held (recorded with the acceptance).
+   * SPEC §11.4 automatic acceptance: the person's `auto_accept` for the offer's event type, as it is now,
+   * must name this action, every condition must hold against the offer's facts, and the price must be 0.
+   * "As it is now" is the grant status (SPEC §7), asked for this call: the person may have changed or
+   * turned off the rule at their AS since the token was issued, and the token's copy is not used. If grant
+   * status can't be had, or names another person, agent or key, the call is refused (fails closed: the
+   * agent puts the offer to the person). Returns the conditions that held (recorded with the acceptance).
    */
-  private checkAutoAccept(o: Offer, accept: string, p: Principal): Record<string, unknown> {
-    const refuse = (why: string) => new Refusal("auto_accept_not_allowed", `offer ${o.offer_id}: ${why}`, { action: o.action, offer_id: o.offer_id });
+  private async checkAutoAccept(o: Offer, accept: string, p: Principal, c: Signed): Promise<Record<string, unknown>> {
+    const refuse = (why: string) =>
+      new Refusal("auto_accept_not_allowed", `offer ${o.offer_id}: ${why}`, { action: o.action, offer_id: o.offer_id, checked_against: "grant_status" });
     if (accept !== "auto") throw refuse(`Agent-Policy-Accept must be "auto", not "${accept}"`);
-    const conditions = p.events[o.eventType]?.auto_accept?.[o.action];
-    if (!conditions) throw refuse(`the person's token has no auto_accept for ${o.action} on ${o.eventType}; put the offer to the person`);
+    const st = await this.issuers
+      .get(p.iss)!
+      .grantStatus(p.grantId, this.opts.policy.connect.mcp)
+      .catch(() => undefined);
+    if (!st?.active) throw refuse("the person's authorization server did not confirm the grant (grant status); put the offer to the person");
+    if (st.sub !== p.sub || st.act?.sub !== c.agent || st.cnf?.jkt !== c.jkt) throw refuse("grant status names a different person, agent or key");
+    const now = Object.assign({}, ...(st.authorization_details ?? []).filter((d) => d.type === "agent-policy").map((d) => d.events ?? {})) as Record<string, EventSubscription>;
+    const conditions = now[o.eventType]?.auto_accept?.[o.action];
+    if (!conditions) {
+      const inToken = !!p.events[o.eventType]?.auto_accept?.[o.action];
+      throw refuse(
+        inToken
+          ? `the person has turned off auto_accept for ${o.action} on ${o.eventType} (grant status; the token's copy is out of date); put the offer to the person`
+          : `the person has no auto_accept for ${o.action} on ${o.eventType}; put the offer to the person`,
+      );
+    }
     const why = autoAcceptFailures(conditions, o);
     if (why.length) throw refuse(why.join("; "));
     return conditions;
@@ -765,16 +811,21 @@ export class Gateway {
 
   /**
    * SPEC §11.4: the offers to put on one card: every open offer from the event the agent named (through any
-   * one of its offers) for this person and grant that the call could run: at least MIN_HOLD_LEFT_MS left
-   * on its hold, and its price within the limits now. If none qualifies, the refusal is the one the
+   * one of its offers) for this person and grant that the call could run: at least the event type's
+   * `min_decision` left on its hold, and its price within the limits now. If none qualifies, the refusal is the one the
    * offer the agent sent would get.
    */
   private choicesFor(offer: Offer, c: Signed, p: Principal): Offer[] {
     const now = Date.now();
     const why = (o: Offer): Refusal | undefined => {
       if (Date.parse(o.hold_until) < now) return new Refusal("offer_invalid", `offer ${o.offer_id} is past its hold_until`, { action: o.action, offer_id: o.offer_id });
-      if (Date.parse(o.hold_until) - now < MIN_HOLD_LEFT_MS) {
-        return new Refusal("offer_invalid", `offer ${o.offer_id} has less than ${MIN_HOLD_LEFT_MS / 60_000} minutes left on its hold, too little to ask the person`, { action: o.action, offer_id: o.offer_id });
+      // SPEC §11.4: the event type's min_decision (at least PT2M).
+      const min = minDecisionMs(this.opts.policy, o.eventType);
+      if (Date.parse(o.hold_until) - now < min) {
+        return new Refusal("offer_invalid", `offer ${o.offer_id} has less than ${min / 60_000} minutes left on its hold (${o.eventType} min_decision), too little to ask the person`, {
+          action: o.action,
+          offer_id: o.offer_id,
+        });
       }
       const rule = this.opts.policy.actions[o.action];
       if (!rule) return new Refusal("unknown_action", `${o.action} is not covered by agent-policy.json`);
@@ -979,12 +1030,15 @@ export class Gateway {
     if (claims.action !== action) throw mismatch(`was issued for ${claims.action}, not ${action}`);
     if (claims.args_sha256 !== hash) throw mismatch("does not match these arguments");
     if (claims.offer_id !== offerId) throw mismatch(claims.offer_id ? `was for offer ${claims.offer_id}` : "was not given for an offer");
+    if (this.confirmations.get(String(claims.confirmation_id))?.status === "cancelled") throw mismatch("is for a confirmation the agent cancelled");
     if (this.usedProofs.has(String(claims.jti))) throw mismatch("has already been used");
     return { jti: String(claims.jti), confirmationId: String(claims.confirmation_id) };
   }
 
   private consumeProof(jti: string, reqKey: string, confirmationId: string) {
     this.usedProofs.add(jti); // single use
+    const c = this.confirmations.get(confirmationId);
+    if (c) c.used = true;
     this.openConfirmation.delete(reqKey);
     this.reservations.delete(confirmationId); // the held spend becomes real spend
   }
@@ -1002,6 +1056,37 @@ export class Gateway {
         await this.refresh(c);
         // SPEC §5.2: for a card with choices, `offer_id` says which offer the person picked.
         res.json({ id: c.id, status: c.status, expires: new Date(c.expires).toISOString(), ...(c.proof ? { proof: c.proof } : {}), ...(c.proof && c.offerId ? { offer_id: c.offerId } : {}) });
+      } catch (err) {
+        if (err instanceof Refusal) err.send(res);
+        else res.status(500).json({ error: String(err) });
+      }
+    };
+  }
+
+  /**
+   * SPEC §5.2: DELETE status_url (signed, the key that asked): the agent no longer needs this confirmation.
+   * It ends as `cancelled`: its held spend is released at once (§4.3), its proof (if any) stops working,
+   * and the next matching call starts a new confirmation.
+   */
+  cancelHandler() {
+    return async (req: Request, res: Response) => {
+      try {
+        const caller = await this.authenticate(req);
+        const c = this.confirmations.get(String(req.params.id));
+        if (!c || c.jkt !== caller.jkt || (caller.principal && caller.principal.sub !== c.sub)) {
+          res.status(404).json({ error: "not_found" });
+          return;
+        }
+        await this.refresh(c);
+        if (c.used || (c.status !== "pending" && c.status !== "approved" && c.status !== "cancelled")) {
+          res.status(409).json({ id: c.id, status: c.used ? "used" : c.status, error: "not_open" });
+          return;
+        }
+        c.status = "cancelled";
+        c.proof = undefined;
+        this.reservations.delete(c.id);
+        for (const [k, id] of this.openConfirmation) if (id === c.id) this.openConfirmation.delete(k);
+        res.json({ id: c.id, status: c.status });
       } catch (err) {
         if (err instanceof Refusal) err.send(res);
         else res.status(500).json({ error: String(err) });
@@ -1032,10 +1117,23 @@ export class Gateway {
   /**
    * POST revoke.endpoint with the bound token in Authorization, signed under §3.2. Revokes the grant here
    * (every token from it gets agent_revoked) and forwards the revocation to the AS (RFC 7009).
+   *
+   * With no token and the body `{ "key": "<keyid>" }`, signed by that key (covering content-digest, with a
+   * nonce), the key revokes itself here (SPEC §7 key compromise): refused at once with invalid_signature,
+   * without waiting for the cached directory to expire. Only a key can revoke itself, so nobody can revoke
+   * another's key, and a thief holding it can only stop it working. Not counted against the key's rate
+   * (§4.2 step 1), so a thief can't use the rate up to block it.
    */
   revokeHandler() {
     return async (req: Request, res: Response) => {
       try {
+        if (!req.get("authorization") && req.body && typeof req.body === "object" && "key" in req.body) {
+          const { jkt } = await this.verifySignature(req, false, true);
+          if (req.body.key !== jkt) throw new Refusal("invalid_signature", "a key can revoke only itself: sign with the key you name (§7)");
+          this.revokedKeys.add(jkt);
+          res.json({ revoked: { key: jkt } });
+          return;
+        }
         const caller = await this.authenticate(req);
         const p = caller.principal;
         if (!p) {
