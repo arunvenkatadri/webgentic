@@ -2,21 +2,21 @@
 
 ## Status: draft, not for production
 
-This repository is a **reference demo for a draft proposal** ([SPEC.md](SPEC.md), `agent-policy/0.6`).
+This repository is a **reference demo for a draft proposal** ([SPEC.md](SPEC.md), `agent-policy/0.7`).
 It exists so that people can read, run and criticise the design. Do not deploy it or copy it into a
 production system:
 
 - Everything runs on localhost and is held in memory. Keys are generated fresh on every run and thrown away.
   No keys, tokens or secrets are stored in the repository.
 - Both authorization servers (the person's own "Acme ID" and Example Air's loyalty sign-in) are **fakes**:
-  no login, no client authentication, and no real consent screen. Their CIBA back channel, introspection and
-  grant status endpoints are not authenticated, and the loyalty member list is hard-coded.
+  no login and no real consent screen. The site authenticates to them with `private_key_jwt`, but its
+  client_id is an http URL on localhost, and the loyalty member list is hard-coded.
 - The agent's event inbox and the site's event outbox are in-memory demos: no persistence, no queue, and
   the agent's offer handling is scripted code, not a language model. The prompt-injection examples show
   where the text arrives, not that a model would resist it.
 - The agent operator's https identity is mapped to a local http server (SPEC §9). A real site must never
   accept such a mapping.
-- Signed key-directory responses, token status lists, AP2 mandates, MCP CIMD and C2PA checks are not
+- Signed key-directory responses, token status lists, refresh-token rotation, AP2 mandates, MCP CIMD and C2PA checks are not
   implemented (see "Not implemented" in the README).
 - The draft itself is still changing. A security property it claims may not hold yet; the README's
   "Spec feedback" lists known gaps.

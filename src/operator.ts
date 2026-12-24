@@ -39,7 +39,8 @@ export function createOperatorApp(publicOrigin: string, getKeys: () => JWK[]) {
   app.get(HTTP_MESSAGE_SIGNATURES_DIRECTORY, (_req, res) => {
     // NOTE: the Web Bot Auth draft also asks for this response to be signed by the listed keys.
     // Omitted here to keep the demo small.
-    res.type("application/http-message-signatures-directory+json").send(JSON.stringify({ keys: getKeys() }));
+    // SPEC §3.2, §7: sites may cache this for max-age; a removed key stops working within that time.
+    res.set("Cache-Control", "max-age=60").type("application/http-message-signatures-directory+json").send(JSON.stringify({ keys: getKeys() }));
   });
 
   app.post("/inbox/:id", express.raw({ type: "*/*" }), async (req, res) => {

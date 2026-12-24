@@ -13,13 +13,15 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { generateNonce, sign as signWebBotAuth, type RequestDescriptor } from "web-bot-auth";
 import { signerFromJWK } from "web-bot-auth/crypto";
-import { decodeJwt, type JWK } from "jose";
+import { SignJWT, decodeJwt, importJWK, type JWK } from "jose";
+import { randomUUID } from "node:crypto";
 import type { AgentKey } from "./keys.ts";
 import { contentDigest } from "./keys.ts";
 import { autoAcceptFailures, type AgentPolicy, type AutoAcceptConditions } from "./policy.ts";
 import type { AgentPolicyDetails } from "./auth-server.ts";
 import { ACCEPT_HEADER, CONFIRMATION_HEADER, OFFER_HEADER, OPTIONAL_COMPONENTS, TOKEN_COMPONENTS } from "./gateway.ts";
 import { verifyEvent, type EventOffer, type SiteEvent } from "./events.ts";
+import { tokenClock } from "./clock.ts";
 import type { InboxHandler, Inboxes } from "./operator.ts";
 
 /** What the agent asks the AS for: like `authorization_details`, but the agent fills in each `inbox`. */
@@ -90,6 +92,10 @@ export type OnAsk = (event: SiteEvent, offers: EventOffer[], whyNotAuto: Record<
 export class Agent implements InboxHandler {
   /** The person's key-bound token, once we have one. */
   token?: string;
+  /** SPEC §3.4: the key-bound refresh token (offline access), so the agent can act on events later. */
+  refresh?: string;
+  /** Called when the agent gets a new access token from its refresh token (the demo prints it). */
+  onRefresh?: (why: string) => void;
   grantId?: string;
   /** What the person granted (SPEC §3.3 `authorization_details`). */
   details?: Omit<AgentPolicyDetails, "type">;
@@ -186,7 +192,7 @@ export class Agent implements InboxHandler {
   }
 
   async connect() {
-    this.client = new Client({ name: "demo-agent", version: "0.6.0" });
+    this.client = new Client({ name: "demo-agent", version: "0.7.0" });
     await this.client.connect(new StreamableHTTPClientTransport(new URL(this.policy!.connect.mcp), { fetch: this.signedFetch }));
     return this.client;
   }
@@ -199,14 +205,30 @@ export class Agent implements InboxHandler {
     return (await this.client!.listTools()).tools;
   }
 
-  /** Call a tool; returns the parsed JSON result, or throws PolicyRefused. */
+  /**
+   * Call a tool; returns the parsed JSON result, or throws PolicyRefused. If the access token has expired
+   * and the agent holds a refresh token, it refreshes once and retries the same call (SPEC §3.4).
+   */
   async call(name: string, args: Record<string, unknown>) {
-    try {
+    const headers = { offer: this.offer, accept: this.accept, confirmation: this.confirmation };
+    const once = async () => {
       const result = await this.client!.callTool({ name, arguments: args });
       const refusal = (result.structuredContent as { agent_policy_refusal?: RefusalBody } | undefined)?.agent_policy_refusal;
       if (result.isError && refusal) throw new PolicyRefused(refusal, "tool-result");
       const text = (result.content as { type: string; text: string }[])[0]?.text;
       return JSON.parse(text);
+    };
+    try {
+      try {
+        return await once();
+      } catch (err) {
+        const e = unwrap(err);
+        if (!(e instanceof PolicyRefused) || e.body.reason !== "invalid_token" || !this.refresh || !this.token || !isExpired(this.token)) throw e;
+        await this.refreshToken();
+        this.onRefresh?.(`the access token had expired; refreshed with the key-bound refresh token, then retried ${name}`);
+        Object.assign(this, headers);
+        return await once();
+      }
     } catch (err) {
       throw unwrap(err);
     } finally {
@@ -260,15 +282,18 @@ export class Agent implements InboxHandler {
         resource: this.policy!.connect.mcp, // RFC 8707: aud = the MCP resource URI
         authorization_details: [{ type: "agent-policy", ...details }],
         agent: { id: this.operator, jkt: this.key.jkt },
+        // SPEC §3.4: a key-bound refresh token, so the agent can act on an offer days later.
+        offline_access: true,
       }),
     });
-    const body = (await res.json()) as { access_token?: string; grant_id?: string; error?: string; error_description?: string };
+    const body = (await res.json()) as { access_token?: string; refresh_token?: string; grant_id?: string; error?: string; error_description?: string };
     if (!body.access_token) {
       if (inbox) this.inboxes!.close(inbox);
       throw new Error(`authorization failed: ${body.error} ${body.error_description ?? ""}`);
     }
     this.closeInbox();
     this.token = body.access_token;
+    this.refresh = body.refresh_token;
     this.grantId = body.grant_id;
     this.details = details;
     this.inbox = inbox;
@@ -288,15 +313,33 @@ export class Agent implements InboxHandler {
     return out;
   }
 
-  /** A new token from the same grant (stand-in for a refresh token). */
-  async refreshToken() {
+  /**
+   * SPEC §3.4: a new access token from the same grant. The refresh token is bound to the agent key, so the
+   * request carries a DPoP proof (RFC 9449) signed by that key.
+   */
+  async refreshToken(opts: { proofKey?: AgentKey } = {}) {
+    if (!this.refresh) throw new Error("refresh failed: no refresh token (the agent did not ask for offline access)");
     const iss = String(decodeJwt(this.token!).iss);
     const as = this.authServers.find((a) => a.issuer === iss)!;
-    const res = await fetch(as.token_endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ grant_id: this.grantId }) });
+    const res = await fetch(as.token_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json", dpop: await this.dpopProof(as.token_endpoint, opts.proofKey ?? this.key) },
+      body: JSON.stringify({ grant_type: "refresh_token", refresh_token: this.refresh }),
+    });
     const body = (await res.json()) as { access_token?: string; error?: string; error_description?: string };
     if (!body.access_token) throw new Error(`refresh failed: ${body.error} ${body.error_description ?? ""}`);
     this.token = body.access_token;
     return this.token;
+  }
+
+  /** RFC 9449 DPoP proof for POST `url`, signed by `key`, with the public key in the header. */
+  async dpopProof(url: string, key: AgentKey = this.key) {
+    const { kid: _k, alg: _a, ...jwk } = key.publicJwk;
+    return new SignJWT({ htm: "POST", htu: url })
+      .setProtectedHeader({ alg: "EdDSA", typ: "dpop+jwt", jwk })
+      .setIssuedAt()
+      .setJti(randomUUID())
+      .sign(await importJWK(key.privateJwk, "EdDSA"));
   }
 
   /** SPEC §7 site endpoint: POST revoke.endpoint with the bound token, signed under §3.2. */
@@ -432,6 +475,14 @@ export class Agent implements InboxHandler {
     }
   }
 }
+
+const isExpired = (token: string) => {
+  try {
+    return (decodeJwt(token).exp ?? 0) * 1000 < tokenClock.now();
+  } catch {
+    return false;
+  }
+};
 
 /** The MCP SDK wraps errors thrown by our fetch, and turns JSON-RPC errors into McpError. */
 function unwrap(err: unknown): unknown {

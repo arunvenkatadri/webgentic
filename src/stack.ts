@@ -27,7 +27,7 @@ async function listen(): Promise<{ server: Server; url: string }> {
   return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
-export interface StackOptions extends Partial<Pick<AuthServerOptions, "consent" | "approve">>, Pick<SiteOptions, "unsigned" | "retryBaseMs" | "onDeliveryAttempt"> {}
+export interface StackOptions extends Partial<Pick<AuthServerOptions, "consent" | "approve">>, Pick<SiteOptions, "unsigned" | "retryBaseMs" | "onDeliveryAttempt" | "directoryFetchRate"> {}
 
 export async function startStack(opts: StackOptions = {}) {
   const as = await listen();
@@ -36,7 +36,8 @@ export async function startStack(opts: StackOptions = {}) {
 
   const approve = opts.approve ?? (async () => true);
   const consent = opts.consent ?? true;
-  const acme = express().use(await createAuthServer({ issuer: as.url, name: "Acme ID", consent, approve, members: ACME_CLAIMS, program: "Example Air Miles" }));
+  const acmeAuth = await createAuthServer({ issuer: as.url, name: "Acme ID", consent, approve, members: ACME_CLAIMS, program: "Example Air Miles" });
+  const acme = express().use(acmeAuth);
   const memberAuth = await createAuthServer({ issuer: site.url, name: "Example Air", consent, approve, members: MEMBERS, program: "Example Air Miles" });
 
   const operatorKeys: JWK[] = [];
@@ -51,6 +52,7 @@ export async function startStack(opts: StackOptions = {}) {
     netFetch,
     retryBaseMs: opts.retryBaseMs ?? 20,
     onDeliveryAttempt: opts.onDeliveryAttempt,
+    directoryFetchRate: opts.directoryFetchRate,
   });
 
   as.server.on("request", acme);
@@ -66,6 +68,8 @@ export async function startStack(opts: StackOptions = {}) {
     operatorLocalUrl: operator.url,
     siteUrl: site.url,
     site: s,
+    /** What the person can change at each AS without a new consent (SPEC §7). */
+    authControls: { acme: acmeAuth.controls, member: memberAuth.controls },
     operator: op.controls,
     /** The operator's private inboxes (SPEC §11.1): agents open one per grant and close it on disconnect. */
     inboxes: op.inboxes,

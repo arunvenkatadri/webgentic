@@ -7,20 +7,25 @@
 // - GET  /.well-known/oauth-authorization-server : RFC 8414 metadata (found via the site's RFC 9728 PRM).
 // - POST /oauth/token      : issues the person's token for one agent key. No real login: the `consent`
 //                            option (a CLI flag in the demo) stands in for the person clicking "Allow".
-//                            Each consent creates a new grant (`grant_id`, SPEC §7). Sending `grant_id`
-//                            instead re-issues a token from an existing grant (a stand-in for a refresh token).
-// - POST /oauth/revoke     : RFC 7009. Revokes the token's whole grant (SPEC §7).
-// - POST /oauth/introspect : RFC 7662, so sites can check a token (SPEC §7).
-// - POST /oauth/grant-status : SPEC §7 grant status: is this grant still active? Asked by grant_id, not by
-//                            token, so it keeps answering after every token from the grant has expired
-//                            (sites run it before each event delivery, SPEC §11.1).
-// - POST /bc-authorize, GET /bc-authorize/:id : a CIBA-shaped back channel (SPEC §5.5). `approve` stands in
+//                            Each consent creates a new grant (`grant_id`, SPEC §7). With `offline_access`
+//                            (required when the agent asks for `events`, SPEC §3.4) it also issues a refresh
+//                            token bound to the agent key: `grant_type=refresh_token` needs a DPoP proof
+//                            (RFC 9449) signed by the key in `cnf.jkt`.
+// - POST /oauth/revoke     : RFC 7009. Revokes the token's whole grant (SPEC §7), refresh token included.
+// SPEC §5.5, §7: the next three need the site to authenticate as an OAuth client (private_key_jwt,
+// RFC 7523), with a Client ID Metadata Document as its client_id. Unknown callers get 401 invalid_client.
+// - POST /oauth/introspect : RFC 7662, so sites can check a token (SPEC §7). Only for tokens whose `aud`
+//                            is on the client's origin.
+// - POST /oauth/grant-status : SPEC §7 grant status: is this grant still active, and what does it allow now?
+//                            Asked by grant_id, not by token. Only for grants whose resource is on the
+//                            client's origin.
+// - POST /bc-authorize, POST /bc-authorize/:id : a CIBA-shaped back channel (SPEC §5.5). `approve` stands in
 //                            for the person's app drawing the card and the passkey tap. A card with
 //                            `choices` (an event's offers, SPEC §11.4) is answered with the chosen offer_id.
 // - GET  /jwks.json        : the AS signing key.
 import express from "express";
 import { randomUUID, createHash } from "node:crypto";
-import { SignJWT, decodeJwt, exportJWK, generateKeyPair, type JWK } from "jose";
+import { SignJWT, calculateJwkThumbprint, createLocalJWKSet, decodeJwt, decodeProtectedHeader, exportJWK, generateKeyPair, importJWK, jwtVerify, type JWK } from "jose";
 import type { AutoAcceptConditions } from "./policy.ts";
 import { tokenClock } from "./clock.ts";
 
@@ -93,6 +98,14 @@ export interface AuthServerOptions {
   /** Loyalty accounts this AS knows: `sub` -> tier. Puts a `membership` claim in their tokens (SPEC §10). */
   members?: Record<string, string>;
   program?: string;
+  /** fetch for client metadata documents (SPEC §5.5, §7). */
+  fetch?: typeof fetch;
+}
+
+/** Test and demo hooks: what the person can change at their AS without a new consent (SPEC §7, §11.1). */
+export interface AuthServerControls {
+  /** The person changes which event types this grant receives (the grant's inbox stays the same). */
+  setEvents(grantId: string, events: Record<string, Omit<EventSubscription, "inbox">>): void;
 }
 
 type ConfirmStatus = "pending" | "approved" | "denied";
@@ -105,7 +118,12 @@ interface Grant {
   resource: string;
   details: AgentPolicyDetails[];
   revoked: boolean;
+  /** SPEC §3.4: the refresh token, bound to `jkt`; lives as long as the grant. */
+  refreshToken?: string;
 }
+
+const DPOP_MAX_AGE_S = 60;
+const CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
 export async function createAuthServer(opts: AuthServerOptions) {
   const { privateKey, publicKey } = await generateKeyPair("EdDSA", { crv: "Ed25519" });
@@ -113,6 +131,59 @@ export async function createAuthServer(opts: AuthServerOptions) {
   const confirmations = new Map<string, { status: ConfirmStatus; req: ConfirmRequest; choice?: string }>();
   const grants = new Map<string, Grant>();
   const revokedTokens = new Set<string>(); // jti
+  const seenJtis = new Map<string, number>(); // DPoP proofs and client assertions: jti -> expiry
+  const doFetch = opts.fetch ?? fetch;
+
+  const once = (jti: string | undefined, ttlS: number) => {
+    const now = Date.now();
+    for (const [k, exp] of seenJtis) if (exp < now) seenJtis.delete(k);
+    if (!jti || seenJtis.has(jti)) return false;
+    seenJtis.set(jti, now + ttlS * 1000);
+    return true;
+  };
+
+  /**
+   * SPEC §5.5, §7: the site authenticates with private_key_jwt (RFC 7523). Its client_id is the URL of a
+   * Client ID Metadata Document listing its keys. Returns the client_id, or undefined (401 invalid_client).
+   */
+  async function authenticateClient(body: any): Promise<string | undefined> {
+    try {
+      if (body?.client_assertion_type !== CLIENT_ASSERTION_TYPE) return undefined;
+      const assertion = String(body.client_assertion ?? "");
+      const clientId = String(decodeJwt(assertion).iss);
+      const doc = (await (await doFetch(clientId)).json()) as { client_id: string; jwks: { keys: JWK[] } };
+      if (doc.client_id !== clientId) return undefined;
+      const { payload } = await jwtVerify(assertion, createLocalJWKSet(doc.jwks as any), { issuer: clientId, subject: clientId, audience: opts.issuer, maxTokenAge: "120s" });
+      if (!payload.exp || !once(payload.jti, 120)) return undefined;
+      return clientId;
+    } catch {
+      return undefined;
+    }
+  }
+  const sameOrigin = (a: string, b: string) => {
+    try {
+      return new URL(a).origin === new URL(b).origin;
+    } catch {
+      return false;
+    }
+  };
+  const invalidClient = (res: express.Response) => res.status(401).json({ error: "invalid_client", error_description: "authenticate as a registered client (private_key_jwt)" });
+
+  /** RFC 9449 DPoP proof for `POST token_endpoint`, signed by the key whose thumbprint is `jkt`. */
+  async function checkDpop(proof: string | undefined, jkt: string): Promise<string | undefined> {
+    if (!proof) return "a DPoP proof signed by the agent's key is required";
+    try {
+      const header = decodeProtectedHeader(proof);
+      if (header.typ !== "dpop+jwt" || !header.jwk) return "DPoP proof needs typ dpop+jwt and a jwk";
+      if ((await calculateJwkThumbprint(header.jwk as JWK, "sha256")) !== jkt) return "DPoP proof is not signed by the key this grant is bound to";
+      const { payload } = await jwtVerify(proof, await importJWK(header.jwk as JWK, String(header.alg)), { typ: "dpop+jwt", maxTokenAge: `${DPOP_MAX_AGE_S}s` });
+      if (payload.htm !== "POST" || payload.htu !== `${opts.issuer}/oauth/token`) return "DPoP proof is for another request";
+      if (!once(payload.jti, DPOP_MAX_AGE_S * 2)) return "DPoP proof replayed";
+      return undefined;
+    } catch (e) {
+      return `bad DPoP proof: ${(e as Error).message}`;
+    }
+  }
 
   const app = express.Router();
   app.use(express.json());
@@ -128,6 +199,10 @@ export async function createAuthServer(opts: AuthServerOptions) {
       backchannel_authentication_endpoint: `${opts.issuer}/bc-authorize`,
       jwks_uri: `${opts.issuer}/jwks.json`,
       authorization_details_types_supported: ["agent-policy", "agent-policy-confirmation"],
+      grant_types_supported: ["refresh_token", "urn:openid:params:grant-type:ciba"],
+      dpop_signing_alg_values_supported: ["EdDSA"],
+      token_endpoint_auth_methods_supported: ["private_key_jwt", "none"],
+      client_id_metadata_document_supported: true,
       service_name: opts.name,
     });
   });
@@ -159,18 +234,24 @@ export async function createAuthServer(opts: AuthServerOptions) {
       .sign(privateKey);
   };
 
-  // Simplified grant: { user, resource, authorization_details, agent: { id, jkt } } -> key-bound token.
-  // A real deployment would use the authorization-code flow (or token exchange) with a consent screen
-  // that shows the requested authorization_details, and refresh tokens instead of `grant_id`.
+  // Simplified grant: { user, resource, authorization_details, agent: { id, jkt }, offline_access } ->
+  // key-bound token (+ refresh token). A real deployment would use the authorization-code flow (or token
+  // exchange) with a consent screen that shows the requested authorization_details.
   app.post("/oauth/token", async (req, res) => {
-    const { user, resource, authorization_details, agent, grant_id } = req.body ?? {};
-    if (grant_id) {
-      const g = grants.get(String(grant_id));
+    const { user, resource, authorization_details, agent, offline_access, grant_type, refresh_token } = req.body ?? {};
+    if (grant_type === "refresh_token") {
+      // SPEC §3.4: the refresh token is bound to the agent key, so a stolen one is useless without it.
+      const g = [...grants.values()].find((x) => x.refreshToken && x.refreshToken === String(refresh_token ?? ""));
       if (!g || g.revoked) {
         res.status(400).json({ error: "invalid_grant", error_description: "the grant is unknown or revoked" });
         return;
       }
-      res.json({ access_token: await mint(g), token_type: "Bearer", expires_in: 900, grant_id: g.id });
+      const why = await checkDpop(req.get("dpop"), g.jkt);
+      if (why) {
+        res.status(400).json({ error: "invalid_dpop_proof", error_description: why });
+        return;
+      }
+      res.json({ access_token: await mint(g), token_type: "Bearer", expires_in: 900, grant_id: g.id, refresh_token: g.refreshToken });
       return;
     }
     const details = authorization_details as AgentPolicyDetails[] | undefined;
@@ -178,8 +259,18 @@ export async function createAuthServer(opts: AuthServerOptions) {
       res.status(400).json({ error: "invalid_request" });
       return;
     }
-    // SPEC §11.1: the agent sends a private inbox URL per grant; the AS keeps it in authorization_details.
+    // SPEC §3.4: an agent that asks for events must be able to act on them later, so it needs offline access.
+    if (details.some((d) => Object.keys(d.events ?? {}).length > 0) && offline_access !== true) {
+      res.status(400).json({ error: "invalid_authorization_details", error_description: "events need offline_access (a key-bound refresh token)" });
+      return;
+    }
+    // SPEC §11.1: the agent sends one private inbox URL per grant; the AS keeps it in authorization_details.
     for (const d of details) {
+      const inboxes = new Set(Object.values(d.events ?? {}).map((e) => e?.inbox));
+      if (inboxes.size > 1) {
+        res.status(400).json({ error: "invalid_authorization_details", error_description: "one inbox URL per grant, the same for every event type" });
+        return;
+      }
       for (const [type, sub] of Object.entries(d.events ?? {})) {
         if (!/^https:\/\//.test(String(sub?.inbox))) {
           res.status(400).json({ error: "invalid_authorization_details", error_description: `events.${type} needs an https inbox` });
@@ -193,13 +284,20 @@ export async function createAuthServer(opts: AuthServerOptions) {
     }
     // A new consent is a new grant: that is how a person "rebinds" after a revocation (SPEC §7).
     const g: Grant = { id: `g_${randomUUID().slice(0, 8)}`, sub: user, agent: agent.id, jkt: agent.jkt, resource, details, revoked: false };
+    if (offline_access === true) g.refreshToken = `rt_${randomUUID()}`;
     grants.set(g.id, g);
-    res.json({ access_token: await mint(g), token_type: "Bearer", expires_in: 900, grant_id: g.id, authorization_details: details });
+    res.json({ access_token: await mint(g), token_type: "Bearer", expires_in: 900, grant_id: g.id, authorization_details: details, ...(g.refreshToken ? { refresh_token: g.refreshToken } : {}) });
   });
 
   // RFC 7009. Anyone holding the token may revoke it: presenting it can only remove access.
   // SPEC §7: revocation applies to the grant, so every token from it stops working.
   app.post("/oauth/revoke", (req, res) => {
+    const byRefresh = [...grants.values()].find((x) => x.refreshToken && x.refreshToken === String(req.body?.token ?? ""));
+    if (byRefresh) {
+      byRefresh.revoked = true;
+      res.status(200).end();
+      return;
+    }
     try {
       const claims = decodeJwt(String(req.body?.token ?? ""));
       if (claims.jti) revokedTokens.add(claims.jti);
@@ -211,8 +309,10 @@ export async function createAuthServer(opts: AuthServerOptions) {
     res.status(200).end();
   });
 
-  // RFC 7662 (unauthenticated here because everything runs on localhost).
-  app.post("/oauth/introspect", (req, res) => {
+  // RFC 7662, for authenticated clients, about tokens for their own origin.
+  app.post("/oauth/introspect", async (req, res) => {
+    const client = await authenticateClient(req.body);
+    if (!client) return void invalidClient(res);
     let claims;
     try {
       claims = decodeJwt(String(req.body?.token ?? ""));
@@ -222,26 +322,30 @@ export async function createAuthServer(opts: AuthServerOptions) {
     }
     const expired = (claims.exp ?? 0) * 1000 < tokenClock.now();
     const g = grants.get(String(claims.grant_id));
-    const active = claims.iss === opts.issuer && !expired && !revokedTokens.has(String(claims.jti)) && !!g && !g.revoked;
+    const active = claims.iss === opts.issuer && !expired && !revokedTokens.has(String(claims.jti)) && !!g && !g.revoked && sameOrigin(String(claims.aud), client);
     res.json(active ? { active, sub: claims.sub, cnf: claims.cnf, exp: claims.exp, grant_id: claims.grant_id } : { active: false });
   });
 
-  // SPEC §7 grant status. Asked by grant_id, so it outlives every access token from the grant. It answers
-  // only about grants for the asking resource (the site names its MCP resource URI; a real AS would also
-  // authenticate the site as a client, as for RFC 7662 introspection). Unknown, revoked, or another
-  // resource's grant: { active: false } and nothing else.
-  app.post("/oauth/grant-status", (req, res) => {
+  // SPEC §7 grant status. Asked by grant_id, so it outlives every access token from the grant. Only for an
+  // authenticated client, and only about grants whose resource is on that client's origin. Unknown,
+  // revoked, or another resource's grant: { active: false } and nothing else. The answer carries what the
+  // grant allows now (SPEC §7: the site uses it, not the copy in an old token).
+  app.post("/oauth/grant-status", async (req, res) => {
+    const client = await authenticateClient(req.body);
+    if (!client) return void invalidClient(res);
     const g = grants.get(String(req.body?.grant_id ?? ""));
-    if (!g || g.revoked || g.resource !== String(req.body?.resource ?? "")) {
+    if (!g || g.revoked || g.resource !== String(req.body?.resource ?? "") || !sameOrigin(g.resource, client)) {
       res.json({ active: false });
       return;
     }
-    res.json({ active: true, grant_id: g.id, sub: g.sub, act: { sub: g.agent }, cnf: { jkt: g.jkt }, resource: g.resource });
+    res.json({ active: true, grant_id: g.id, sub: g.sub, act: { sub: g.agent }, cnf: { jkt: g.jkt }, resource: g.resource, authorization_details: g.details });
   });
 
   // CIBA-shaped back channel (OpenID CIBA §7.1, heavily simplified: no client registration or
   // authentication, and the site polls this endpoint instead of the token endpoint).
-  app.post("/bc-authorize", (req, res) => {
+  app.post("/bc-authorize", async (req, res) => {
+    const client = await authenticateClient(req.body);
+    if (!client || client !== (req.body as ConfirmRequest).client_id) return void invalidClient(res);
     const body = req.body as ConfirmRequest;
     const id = randomUUID();
     const entry: { status: ConfirmStatus; req: ConfirmRequest; choice?: string } = { status: "pending", req: body };
@@ -260,14 +364,24 @@ export async function createAuthServer(opts: AuthServerOptions) {
     res.json({ auth_req_id: id, expires_in: 120 });
   });
 
-  app.get("/bc-authorize/:id", (req, res) => {
+  app.post("/bc-authorize/:id", async (req, res) => {
+    const client = await authenticateClient(req.body);
+    if (!client) return void invalidClient(res);
     const entry = confirmations.get(req.params.id);
-    if (!entry) {
+    if (!entry || entry.req.client_id !== client) {
       res.status(404).json({ error: "unknown_auth_req_id" });
       return;
     }
     res.json({ status: entry.status, sub: entry.req.login_hint, ...(entry.choice ? { offer_id: entry.choice } : {}) });
   });
 
-  return app;
+  const controls: AuthServerControls = {
+    setEvents(grantId, events) {
+      const g = grants.get(grantId)!;
+      const inbox = Object.values(g.details[0].events ?? {})[0]?.inbox;
+      if (!inbox) throw new Error("this grant has no inbox");
+      g.details = g.details.map((d) => (d.type === "agent-policy" ? { ...d, events: Object.fromEntries(Object.entries(events).map(([t, e]) => [t, { inbox, ...e }])) } : d));
+    },
+  };
+  return Object.assign(app, { controls });
 }

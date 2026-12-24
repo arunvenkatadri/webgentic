@@ -6,7 +6,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { HTTP_MESSAGE_SIGNATURES_DIRECTORY } from "web-bot-auth";
-import { createRemoteJWKSet, type JWK } from "jose";
+import { SignJWT, createRemoteJWKSet, importJWK, type JWK } from "jose";
+import { randomUUID } from "node:crypto";
 import { buildPolicy, isoDuration, type AgentPolicy, type OfferFacts } from "./policy.ts";
 import { Gateway, type Caller, type GrantSeen, type TrustedIssuer } from "./gateway.ts";
 import { convert, createMcpServer, describe, FLIGHTS, quote, Store, type Flight } from "./mcp.ts";
@@ -88,28 +89,59 @@ export interface SiteOptions {
   /** First event-delivery retry delay (doubles each time). */
   retryBaseMs?: number;
   onDeliveryAttempt?: ConstructorParameters<typeof EventOutbox>[0]["onAttempt"];
+  /** SPEC §3.2: how often, per IP address, an unverified request may make the gateway fetch a key directory. */
+  directoryFetchRate?: string;
 }
 
-const postJson = async (url: string, body: unknown) =>
-  (await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json() as any;
+/** The path of the site's Client ID Metadata Document: its client_id at every AS (SPEC §5.5, §7). */
+export const CLIENT_METADATA_PATH = "/.well-known/oauth-client.json";
 
-/** The site's client for one authorization server (fixed paths: the demo controls both fake ASes). */
-function trustedIssuer(issuer: string): TrustedIssuer {
+/** SPEC §5.5, §7: calls the site makes to an AS as an authenticated client (private_key_jwt, RFC 7523). */
+export type ClientPost = (issuer: string, path: string, body: Record<string, unknown>) => Promise<any>;
+
+async function makeClient(clientId: string): Promise<{ post: ClientPost; jwk: JWK }> {
+  const key = await generateAgentKey();
+  const signingKey = await importJWK(key.privateJwk, "EdDSA");
+  const post: ClientPost = async (issuer, path, body) => {
+    const client_assertion = await new SignJWT({})
+      .setProtectedHeader({ alg: "EdDSA", kid: key.jkt })
+      .setIssuer(clientId)
+      .setSubject(clientId)
+      .setAudience(issuer)
+      .setIssuedAt()
+      .setExpirationTime("60s")
+      .setJti(randomUUID())
+      .sign(signingKey);
+    const res = await fetch(`${issuer}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...body, client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", client_assertion }),
+    });
+    return res.json();
+  };
+  return { post, jwk: key.publicJwk };
+}
+
+/**
+ * The site's client for one authorization server (fixed paths: the demo controls both fake ASes). Every
+ * call but revocation is authenticated as the site's registered client (SPEC §5.5, §7).
+ */
+function trustedIssuer(issuer: string, post: ClientPost): TrustedIssuer {
   return {
     issuer,
     keys: createRemoteJWKSet(new URL(`${issuer}/jwks.json`)),
-    introspect: async (token) => (await postJson(`${issuer}/oauth/introspect`, { token })).active === true,
+    introspect: async (token) => (await post(issuer, "/oauth/introspect", { token })).active === true,
     // SPEC §7 grant status, by grant_id: still answers after the grant's tokens have expired.
-    grantStatus: async (grantId, resource) => postJson(`${issuer}/oauth/grant-status`, { grant_id: grantId, resource }),
+    grantStatus: async (grantId, resource) => post(issuer, "/oauth/grant-status", { grant_id: grantId, resource }),
     revoke: async (token) => {
       await fetch(`${issuer}/oauth/revoke`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token }) });
     },
     startConfirmation: async (r) => {
-      const { auth_req_id, expires_in } = await postJson(`${issuer}/bc-authorize`, r);
+      const { auth_req_id, expires_in } = await post(issuer, "/bc-authorize", r as unknown as Record<string, unknown>);
       return { authReqId: auth_req_id, expiresIn: expires_in };
     },
     confirmationStatus: async (id) => {
-      const r = (await (await fetch(`${issuer}/bc-authorize/${id}`)).json()) as any;
+      const r = await post(issuer, `/bc-authorize/${id}`, {});
       return { status: r.status, choice: r.offer_id };
     },
   };
@@ -117,6 +149,8 @@ function trustedIssuer(issuer: string): TrustedIssuer {
 
 export async function createSite(opts: SiteOptions) {
   const policy = buildPolicy(opts.origin, { unsigned: opts.unsigned });
+  const clientId = `${opts.origin}${CLIENT_METADATA_PATH}`;
+  const client = await makeClient(clientId);
   const store = new Store();
   const media = { uri: policy.media.index, index: buildMediaIndex };
   const netFetch = opts.netFetch ?? fetch;
@@ -132,7 +166,9 @@ export async function createSite(opts: SiteOptions) {
 
   const gateway = new Gateway({
     policy,
-    issuers: [opts.origin, ...opts.externalIssuers].map(trustedIssuer),
+    issuers: [opts.origin, ...opts.externalIssuers].map((i) => trustedIssuer(i, client.post)),
+    directoryFetchRate: opts.directoryFetchRate,
+    clientId,
     quote,
     convert,
     describe: (action, args) => describe(store, action, args),
@@ -178,6 +214,11 @@ export async function createSite(opts: SiteOptions) {
           skipped.push({ grant_id: g.grantId, why: check.why! });
           continue;
         }
+        // SPEC §7: grant status says what the grant allows now; the copy from the last token may be old.
+        if (!check.events?.[type]) {
+          skipped.push({ grant_id: g.grantId, why: `the grant no longer asks for ${type}` });
+          continue;
+        }
       }
       const allowedOffers = policy.events[type].offers ?? [];
       const event_id = outbox.newEventId();
@@ -218,7 +259,9 @@ export async function createSite(opts: SiteOptions) {
       arrives: to.arrives_at,
       destination: to.to,
       later_by: isoDuration(later),
+      arrives_later_by: isoDuration(Math.max(0, Date.parse(to.arrives_at) - Date.parse(was.arrives_at))),
       original_departs: was.departs_at,
+      original_arrives: was.arrives_at,
       original_destination: was.to,
     };
     const when = to.date === was.date ? `departs ${HHMM(to.departs_at)}` : `tomorrow ${HHMM(to.departs_at)}, hotel voucher included`;
@@ -269,6 +312,18 @@ export async function createSite(opts: SiteOptions) {
   app.use(express.json({ verify: (req, _res, buf) => ((req as any).rawBody = buf) }));
   app.use(express.urlencoded({ extended: false }));
 
+  // SPEC §5.5, §7: the site's Client ID Metadata Document, its client_id at every AS it calls.
+  app.get(CLIENT_METADATA_PATH, (_req, res) => {
+    res.json({
+      client_id: clientId,
+      client_name: policy.site.name,
+      client_uri: opts.origin,
+      token_endpoint_auth_method: "private_key_jwt",
+      grant_types: ["urn:openid:params:grant-type:ciba"],
+      backchannel_token_delivery_mode: "poll",
+      jwks: { keys: [client.jwk] },
+    });
+  });
   app.get("/.well-known/agent-policy.json", (_req, res) => {
     res.json(policy);
   });
@@ -317,5 +372,5 @@ export async function createSite(opts: SiteOptions) {
   // "Sign in with Example Air": the loyalty AS on the site's own origin (SPEC §10).
   app.use(opts.memberAuth);
 
-  return { app, policy, gateway, store, grants, closedInboxes, publish, disrupt, cancelFlight, eventKey, outbox };
+  return { app, policy, gateway, store, grants, closedInboxes, publish, disrupt, cancelFlight, eventKey, outbox, clientId, clientPost: client.post };
 }

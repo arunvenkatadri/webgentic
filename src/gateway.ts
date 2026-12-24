@@ -101,7 +101,10 @@ export interface TrustedIssuer {
   /** RFC 7662: is the token still active? (SPEC §7) */
   introspect: (token: string) => Promise<boolean>;
   /** SPEC §7 grant status: is the grant still active? By grant_id, for event deliveries (§11.1). */
-  grantStatus: (grantId: string, resource: string) => Promise<{ active: boolean; sub?: string; act?: { sub?: string }; cnf?: { jkt?: string } }>;
+  grantStatus: (
+    grantId: string,
+    resource: string,
+  ) => Promise<{ active: boolean; sub?: string; act?: { sub?: string }; cnf?: { jkt?: string }; authorization_details?: AgentPolicyDetails[] }>;
   /** RFC 7009: the site endpoint forwards revocations here (SPEC §7). */
   revoke: (token: string) => Promise<void>;
   /** SPEC §5.5: the site asks the person through their AS (CIBA). */
@@ -136,6 +139,10 @@ export interface GatewayOptions {
   fetchDirectory?: (url: string) => Promise<{ keys: JWK[] }>;
   /** Called for each verified, unrevoked token. */
   onGrant?: (g: GrantSeen) => void;
+  /** The site's client_id at every AS (its Client ID Metadata Document URL, SPEC §5.5). */
+  clientId?: string;
+  /** SPEC §3.2: per IP address, how often a request may make the gateway fetch a key directory (default 600/min). */
+  directoryFetchRate?: string;
 }
 
 export interface Principal {
@@ -215,6 +222,10 @@ type Decision = { kind: "forward" } | { kind: "respond"; message: JSONRPCMessage
 type Signed = Caller & { jkt: string; agent: string };
 
 const DAY_MS = 86_400_000;
+/** SPEC §3.2: how long a fetched key directory is kept (the operator's max-age; the demo operator sends 60). */
+const DIRECTORY_MAX_AGE_MS = 60_000;
+/** SPEC §11.4: an offer goes on a card only with at least this long left on its hold. */
+export const MIN_HOLD_LEFT_MS = 120_000;
 const PROOF_TTL_S = 300;
 const CONFIRMATION_TTL_MS = 120_000;
 const PROOF_TYP = "agent-policy-confirmation+jwt";
@@ -230,6 +241,12 @@ export class Gateway {
   private confirmations = new Map<string, Confirmation>(); // id -> confirmation
   private openConfirmation = new Map<string, string>(); // `${sub} ${jkt} ${action} ${argsHash}` -> id
   private usedProofs = new Set<string>(); // proof jti
+  /** SPEC §4.3: spend held for open confirmations, by confirmation id (released on use, denial or expiry). */
+  private reservations = new Map<string, { key: string; amount: number; until: number }[]>();
+  /** SPEC §3.2: fetched key directories, by URL. */
+  private directories = new Map<string, { keys: JWK[]; until: number }>();
+  private directoryFetches = new Map<string, number[]>(); // ip -> fetch times
+  private directoryRate;
   private rates;
   private proofKey: { privateKey: KeyObject; publicKey: KeyObject };
   private issuers: Map<string, TrustedIssuer>;
@@ -240,6 +257,7 @@ export class Gateway {
       anonymous: parseRate(opts.policy.defaults.rate.anonymous),
       with_principal: parseRate(opts.policy.defaults.rate.with_principal),
     };
+    this.directoryRate = parseRate(opts.directoryFetchRate ?? "600/min");
     this.proofKey = generateKeyPairSync("ed25519");
     this.issuers = new Map(opts.issuers.map((i) => [i.issuer, i]));
   }
@@ -317,15 +335,43 @@ export class Gateway {
     if (header !== contentDigest(raw)) throw new Refusal("invalid_signature", "Content-Digest does not match the body");
   }
 
-  /** The key that signed: look `keyid` up in the directory named by Signature-Agent. */
-  private async resolveKey(agentUri: string | undefined, keyid: string | undefined) {
+  /**
+   * The key that signed: look `keyid` up in the directory named by Signature-Agent (SPEC §3.2). Directories
+   * are cached for their max-age. A request whose key is not in the cached copy (or with no cached copy)
+   * makes the gateway fetch the directory, which costs a network call before anything is verified, so
+   * those fetches are counted per IP address and refused over `directoryFetchRate`.
+   */
+  private async resolveKey(agentUri: string | undefined, keyid: string | undefined, ip: string, onRate: (r: Refusal) => void) {
     if (!agentUri || !keyid) throw new Error("signature needs a keyid and a Signature-Agent");
     const dirUrl = new URL(HTTP_MESSAGE_SIGNATURES_DIRECTORY, agentUri).href;
-    const dir = await (this.opts.fetchDirectory ?? defaultFetchDirectory)(dirUrl);
-    for (const key of dir.keys) {
-      if ((await calculateJwkThumbprint(key, "sha256")) === keyid) return verifierFromJWK(key as any);
+    const find = async (keys: JWK[]) => {
+      for (const key of keys) if ((await calculateJwkThumbprint(key, "sha256")) === keyid) return key;
+      return undefined;
+    };
+    const cached = this.directories.get(dirUrl);
+    let key = cached && cached.until > Date.now() ? await find(cached.keys) : undefined;
+    if (!key) {
+      const now = Date.now();
+      const recent = (this.directoryFetches.get(ip) ?? []).filter((t) => t > now - this.directoryRate.windowMs);
+      if (recent.length >= this.directoryRate.count) {
+        const retryAfter = Math.max(1, Math.ceil((recent[0] + this.directoryRate.windowMs - now) / 1000));
+        const r = new Refusal("rate_limited", "too many key directory fetches from this address (§3.2)", { retry_after: retryAfter }, { "Retry-After": String(retryAfter) });
+        onRate(r);
+        throw r;
+      }
+      recent.push(now);
+      this.directoryFetches.set(ip, recent);
+      const dir = await (this.opts.fetchDirectory ?? defaultFetchDirectory)(dirUrl);
+      this.directories.set(dirUrl, { keys: dir.keys, until: now + DIRECTORY_MAX_AGE_MS });
+      key = await find(dir.keys);
     }
-    throw new Error(`key ${keyid} is not in ${agentUri}'s key directory`);
+    if (!key) throw new Error(`key ${keyid} is not in ${agentUri}'s key directory`);
+    return verifierFromJWK(key as any);
+  }
+
+  /** Demo and test hook: the cached key directories' max-age has passed (SPEC §7 key compromise). */
+  expireDirectoryCache() {
+    this.directories.clear();
   }
 
   /**
@@ -336,13 +382,14 @@ export class Gateway {
   private async verifySignature(req: Request, hasToken: boolean): Promise<{ agent: string; jkt: string }> {
     this.checkDigest(req, hasToken);
     const required = hasToken ? [...TOKEN_COMPONENTS, ...OPTIONAL_COMPONENTS.filter((h) => req.get(h))] : [];
+    let rateRefusal: Refusal | undefined;
     try {
       const v = await verifyWebBotAuth(this.descriptor(req), {
         algorithms: ["ed25519"],
         requiredComponents: required,
         requiredParameters: hasToken ? ["nonce"] : [],
         clockSkew: CLOCK_SKEW_S,
-        resolver: (c) => this.resolveKey(c.signatureAgent?.uri, c.keyid),
+        resolver: (c) => this.resolveKey(c.signatureAgent?.uri, c.keyid, req.ip ?? "unknown", (r) => (rateRefusal = r)),
       });
       if (!v.signatureAgent) throw new Error("Signature-Agent must be signed");
       const lifetime = (v.expires.getTime() - v.created.getTime()) / 1000;
@@ -350,7 +397,7 @@ export class Gateway {
       if (v.nonce) this.checkNonce(v.nonce, v.expires.getTime() + CLOCK_SKEW_S * 1000); // kept until expires + skew (§3.2)
       return { agent: v.signatureAgent.uri, jkt: v.keyid };
     } catch (err) {
-      throw asSignatureRefusal(err);
+      throw rateRefusal ?? asSignatureRefusal(err);
     }
   }
 
@@ -572,14 +619,18 @@ export class Gateway {
 
     // SPEC §4.2 step 7, §11.4: the offer, and how it was decided.
     if (caller.accept !== undefined && !caller.offer) throw new Refusal("offer_invalid", "Agent-Policy-Accept needs an Agent-Policy-Offer", { action: name });
-    const offer = caller.offer ? this.checkOffer(caller.offer, name, args, p) : undefined;
+    // Starting a card (an offer, no proof, not automatic): the offer sent only names the event; its own hold
+    // and limits are checked with the event's other offers when the card is drawn (SPEC §11.4).
+    const startsCard = !!caller.offer && caller.accept === undefined && !caller.proof;
+    const offer = caller.offer ? this.checkOffer(caller.offer, name, args, p, { holdLater: startsCard }) : undefined;
     const auto = offer && caller.accept !== undefined ? this.checkAutoAccept(offer, caller.accept, p) : undefined;
     // By default every offer goes to the person: a person-approved acceptance needs a proof, whatever the
     // action's `confirm` or the member's tier. An automatic one needs none: the conditions were checked.
     const needsConfirm = offer ? !auto : eff.confirm === "principal";
 
     // SPEC §5.3: the proof is checked before limits.
-    const proofJti = needsConfirm && caller.proof ? await this.verifyProof(caller.proof, p.sub, c.jkt, name, hash, offer?.offer_id) : undefined;
+    const proved = needsConfirm && caller.proof ? await this.verifyProof(caller.proof, p.sub, c.jkt, name, hash, offer?.offer_id) : undefined;
+    const proofJti = proved?.jti;
 
     // SPEC §4.1, §4.3 (step 8): the person's own limits, priced by the site or by the offer's binding price.
     if (rule.require_person_limit && !p.limits[name]) {
@@ -589,10 +640,16 @@ export class Gateway {
       });
     }
     const price = this.price(name, rule, eff.ceiling, p, args, offer);
-    if (price) this.checkLimits(c, p, name, eff.ceiling, price);
+    if (startsCard) {
+      await this.confirm(c, p, name, args, price, offer); // always refuses: needs_confirmation (or why not)
+      return;
+    }
+    // SPEC §4.3: an approved call uses the spend its confirmation held, so other calls can't take it meanwhile.
+    // The same request's own open confirmation does not count against it either.
+    if (price) this.checkLimits(c, p, name, eff.ceiling, price, proved?.confirmationId ?? this.openConfirmation.get(this.confirmKey(p, c.jkt, name, hash, offer)));
 
     if (needsConfirm) {
-      if (proofJti) this.consumeProof(proofJti, this.confirmKey(p, c.jkt, name, hash, offer));
+      if (proved) this.consumeProof(proved.jti, this.confirmKey(p, c.jkt, name, hash, offer), proved.confirmationId);
       else await this.confirm(c, p, name, args, price, offer);
     }
     if (offer) {
@@ -615,14 +672,14 @@ export class Gateway {
     return offer;
   }
 
-  private checkOffer(id: string, action: string, args: Record<string, unknown>, p: Principal): Offer {
+  private checkOffer(id: string, action: string, args: Record<string, unknown>, p: Principal, opts: { holdLater?: boolean } = {}): Offer {
     const invalid = (why: string) => new Refusal("offer_invalid", `offer ${id} ${why}`, { action, offer_id: id });
     const o = this.offers.get(id);
     if (!o) throw invalid("is unknown");
     // SPEC §11.2: the event type's `offers` list is the only place that says which actions an offer can lead to.
     if (!(this.opts.policy.events[o.eventType]?.offers ?? []).includes(action)) throw invalid(`cannot be used: ${o.eventType} offers do not lead to ${action}`);
     if (o.used) throw invalid("has already been used");
-    if (Date.parse(o.hold_until) < Date.now()) throw invalid("is past its hold_until");
+    if (!opts.holdLater && Date.parse(o.hold_until) < Date.now()) throw invalid("is past its hold_until");
     if (o.sub !== p.sub || o.grantId !== p.grantId) throw invalid("was made to a different person or grant");
     if (o.action !== action) throw invalid(`is for ${o.action}, not ${action}`);
     if (argsHash(o.args) !== argsHash(args)) throw invalid("was made for different arguments");
@@ -648,11 +705,17 @@ export class Gateway {
 
   private spentKey = (p: Principal, jkt: string, action: string) => `${p.sub} ${jkt} ${action}`;
 
-  private spentToday(key: string) {
+  /** Spent in the last 24 h, plus what open confirmations hold (SPEC §4.3), except `exceptConfirmation`'s. */
+  private spentToday(key: string, exceptConfirmation?: string) {
     const now = Date.now();
     const recent = (this.spend.get(key) ?? []).filter((s) => s.t > now - DAY_MS);
     this.spend.set(key, recent);
-    return recent.reduce((sum, s) => sum + s.amount, 0);
+    let held = 0;
+    for (const [id, rs] of this.reservations) {
+      if (id === exceptConfirmation) continue;
+      for (const r of rs) if (r.key === key && r.until > now) held += r.amount;
+    }
+    return recent.reduce((sum, s) => sum + s.amount, 0) + held;
   }
 
   /** The site's price in the ceiling's currency, or undefined if no limit can apply to this call. */
@@ -671,7 +734,7 @@ export class Gateway {
   }
 
   /** SPEC §4.3: every limit in its own period; refuse if any is exceeded; report the one with least left. */
-  private checkLimits(c: Signed, p: Principal, action: string, ceiling: Limit | undefined, price: { amount: number; currency: string }) {
+  private checkLimits(c: Signed, p: Principal, action: string, ceiling: Limit | undefined, price: { amount: number; currency: string }, exceptConfirmation?: string) {
     const { amount, currency } = price;
     const key = this.spentKey(p, c.jkt, action);
     const limits: { limit: Limit; source: string }[] = [];
@@ -682,7 +745,7 @@ export class Gateway {
       if (converted === undefined) throw new Refusal("over_limit", `cannot convert the person's limit from ${own.currency} to ${currency}`, { action });
       limits.push({ limit: { ...own, amount: converted, currency }, source: "person's limit" });
     }
-    const checked = limits.map((l) => ({ ...l, remaining: Math.max(0, l.limit.amount - (l.limit.per === "day" ? this.spentToday(key) : 0)) }));
+    const checked = limits.map((l) => ({ ...l, remaining: Math.max(0, l.limit.amount - (l.limit.per === "day" ? this.spentToday(key, exceptConfirmation) : 0)) }));
     const exceeded = checked.filter((l) => amount > l.remaining);
     if (exceeded.length === 0) return;
     const t = checked.reduce((a, b) => (b.remaining < a.remaining ? b : a));
@@ -701,28 +764,36 @@ export class Gateway {
     offer ? `${p.sub} ${jkt} event ${offer.eventId}` : `${p.sub} ${jkt} ${action} ${hash}`;
 
   /**
-   * SPEC §11.4: the offers to put on one card: every open offer from the same event for this person and
-   * grant that the call would be allowed to run (each one's price checked against the limits now), with
-   * the offer the agent sent first.
+   * SPEC §11.4: the offers to put on one card: every open offer from the event the agent named (through any
+   * one of its offers) for this person and grant that the call could run: at least MIN_HOLD_LEFT_MS left
+   * on its hold, and its price within the limits now. If none qualifies, the refusal is the one the
+   * offer the agent sent would get.
    */
   private choicesFor(offer: Offer, c: Signed, p: Principal): Offer[] {
     const now = Date.now();
-    const others = [...this.offers.values()].filter(
-      (o) => o !== offer && o.eventId === offer.eventId && o.sub === p.sub && o.grantId === p.grantId && !o.used && Date.parse(o.hold_until) > now && p.actions.includes(o.action),
-    );
-    const allowed = others.filter((o) => {
+    const why = (o: Offer): Refusal | undefined => {
+      if (Date.parse(o.hold_until) < now) return new Refusal("offer_invalid", `offer ${o.offer_id} is past its hold_until`, { action: o.action, offer_id: o.offer_id });
+      if (Date.parse(o.hold_until) - now < MIN_HOLD_LEFT_MS) {
+        return new Refusal("offer_invalid", `offer ${o.offer_id} has less than ${MIN_HOLD_LEFT_MS / 60_000} minutes left on its hold, too little to ask the person`, { action: o.action, offer_id: o.offer_id });
+      }
       const rule = this.opts.policy.actions[o.action];
-      if (!rule) return false;
+      if (!rule) return new Refusal("unknown_action", `${o.action} is not covered by agent-policy.json`);
       try {
         const eff = this.effective(rule, p);
         const price = this.price(o.action, rule, eff.ceiling, p, o.args, o);
         if (price) this.checkLimits(c, p, o.action, eff.ceiling, price);
-        return true;
-      } catch {
-        return false;
+        return undefined;
+      } catch (e) {
+        if (e instanceof Refusal) return e;
+        throw e;
       }
-    });
-    return [offer, ...allowed].sort((a, b) => this.eventOrder(a) - this.eventOrder(b));
+    };
+    const sameEvent = [...this.offers.values()].filter(
+      (o) => o.eventId === offer.eventId && o.sub === p.sub && o.grantId === p.grantId && !o.used && p.actions.includes(o.action),
+    );
+    const allowed = sameEvent.filter((o) => !why(o));
+    if (allowed.length === 0) throw why(offer)!;
+    return allowed.sort((a, b) => this.eventOrder(a) - this.eventOrder(b));
   }
 
   /** Offers keep the order the event listed them in. */
@@ -763,13 +834,15 @@ export class Gateway {
     const choices: DisplayChoice[] = offers.map((o) => ({ offer_id: o.offer_id, action: o.action, summary: o.display.summary, ...o.price, hold_until: o.hold_until }));
     // SPEC §5.1: a confirmation never outlives the hold of an offer on its card.
     const holdUntil = offer ? Math.min(...offers.map((o) => Date.parse(o.hold_until))) : undefined;
+    const only = offers.length === 1 ? offers[0] : undefined;
+    const onlyText = only ? this.opts.describe(only.action, only.args) : undefined;
     const display: DisplayCard = offer
       ? {
           site: this.opts.policy.site.name,
           action,
-          summary: offers.length === 1 ? offer.display.summary : `${offer.eventSummary}: choose one of ${offers.length}`,
-          ...(offers.length === 1 && price ? { amount: price.amount, currency: price.currency } : {}),
-          items: offers.length === 1 ? [...text.items, { label: "Offer", value: offer.offer_id }, { label: "Held until", value: offer.hold_until }] : [{ label: "Held until", value: new Date(holdUntil!).toISOString() }],
+          summary: only ? only.display.summary : `${offer.eventSummary}: choose one of ${offers.length}`,
+          ...(only ? { amount: only.price.amount, currency: only.price.currency } : {}),
+          items: only ? [...onlyText!.items, { label: "Offer", value: only.offer_id }, { label: "Held until", value: only.hold_until }] : [{ label: "Held until", value: new Date(holdUntil!).toISOString() }],
           choices,
         }
       : {
@@ -780,7 +853,7 @@ export class Gateway {
           items: text.items,
         };
     const started = await iss.startConfirmation({
-      client_id: this.opts.policy.site.origin,
+      client_id: this.opts.clientId ?? this.opts.policy.site.origin,
       login_hint: p.sub,
       binding_message: display.summary, // SPEC §5.5: the summary only
       authorization_details: [{ type: "agent-policy-confirmation", agent: caller.agent, display }],
@@ -804,6 +877,18 @@ export class Gateway {
     };
     this.confirmations.set(c.id, c);
     this.openConfirmation.set(reqKey, c.id);
+    // SPEC §4.3: hold the spend while the person decides (for a card with choices, the dearest choice per
+    // action), so the call after the approval is not refused for a limit something else used meanwhile.
+    const held = new Map<string, number>();
+    if (offer) {
+      for (const o of offers) {
+        const rule = this.opts.policy.actions[o.action];
+        const pr = this.price(o.action, rule, this.effective(rule, p).ceiling, p, o.args, o);
+        const key = this.spentKey(p, caller.jkt, o.action);
+        if (pr) held.set(key, Math.max(held.get(key) ?? 0, pr.amount));
+      }
+    } else if (price) held.set(this.spentKey(p, caller.jkt, action), price.amount);
+    if (held.size) this.reservations.set(c.id, [...held].map(([key, amount]) => ({ key, amount, until: c.expires })));
     throw new Refusal("needs_confirmation", `${display.summary}${display.amount !== undefined ? ` for ${display.amount} ${display.currency}` : ""} needs the person to ${offers.length > 1 ? "choose" : "approve"}`, {
       action,
       ...(offer ? { offer_id: offer.offer_id } : {}),
@@ -825,28 +910,37 @@ export class Gateway {
     if (c.status !== "pending") return;
     if (Date.now() > c.expires) {
       c.status = "expired";
+      this.reservations.delete(c.id);
       return;
     }
     const answer = await this.issuers.get(c.iss)!.confirmationStatus(c.authReqId);
     c.status = answer.status;
+    if (c.status === "denied") this.reservations.delete(c.id);
     if (c.status === "approved" && c.choices) {
       // SPEC §11.4: the person's pick on the card is the approval; the proof is bound to that offer and its args.
       const chosen = answer.choice ? this.offers.get(answer.choice) : c.choices.length === 1 ? this.offers.get(c.choices[0]) : undefined;
       if (!chosen || !c.choices.includes(chosen.offer_id) || chosen.used) {
         c.status = "denied";
+        this.reservations.delete(c.id);
         return;
       }
       c.offerId = chosen.offer_id;
       c.action = chosen.action;
       c.argsHash = argsHash(chosen.args);
     }
-    if (c.status === "approved") c.proof = await this.mintProof(c);
+    if (c.status === "approved") {
+      c.proof = await this.mintProof(c);
+      // The hold lasts as long as the proof can be used; then it lapses on its own.
+      const exp = Number(decodeJwt(c.proof).exp) * 1000;
+      for (const r of this.reservations.get(c.id) ?? []) r.until = exp;
+    } else if (c.status === "denied") this.reservations.delete(c.id);
   }
 
   /** Test hook: let a pending confirmation run out. */
   expireConfirmation(id: string) {
     const c = this.confirmations.get(id);
     if (c) c.expires = Date.now() - 1;
+    for (const r of this.reservations.get(id) ?? []) r.until = Date.now() - 1;
   }
 
   /**
@@ -867,7 +961,7 @@ export class Gateway {
   }
 
   /** Returns the proof's jti if it matches this exact request; does not consume it. SPEC §5.3: else confirmation_mismatch. */
-  private async verifyProof(proof: string, sub: string, jkt: string, action: string, hash: string, offerId?: string): Promise<string> {
+  private async verifyProof(proof: string, sub: string, jkt: string, action: string, hash: string, offerId?: string): Promise<{ jti: string; confirmationId: string }> {
     const mismatch = (why: string) =>
       new Refusal("confirmation_mismatch", `the confirmation proof ${why}; the person was not asked again and the proof was not used up`, { action });
     let claims;
@@ -886,12 +980,13 @@ export class Gateway {
     if (claims.args_sha256 !== hash) throw mismatch("does not match these arguments");
     if (claims.offer_id !== offerId) throw mismatch(claims.offer_id ? `was for offer ${claims.offer_id}` : "was not given for an offer");
     if (this.usedProofs.has(String(claims.jti))) throw mismatch("has already been used");
-    return String(claims.jti);
+    return { jti: String(claims.jti), confirmationId: String(claims.confirmation_id) };
   }
 
-  private consumeProof(jti: string, reqKey: string) {
+  private consumeProof(jti: string, reqKey: string, confirmationId: string) {
     this.usedProofs.add(jti); // single use
     this.openConfirmation.delete(reqKey);
+    this.reservations.delete(confirmationId); // the held spend becomes real spend
   }
 
   /** GET confirmation.status: signed GETs; only the key that asked may read it (SPEC §5.2). */
@@ -921,13 +1016,15 @@ export class Gateway {
    * by token, so the answer does not depend on whether the grant's last access token has expired). The
    * answer must name the same person, agent and key the site learned the grant with.
    */
-  async grantActive(g: GrantSeen): Promise<{ active: boolean; why?: string }> {
+  async grantActive(g: GrantSeen): Promise<{ active: boolean; why?: string; events?: Record<string, EventSubscription> }> {
     if (this.revoked.has(g.grantId)) return { active: false, why: "grant revoked here" };
     const iss = this.issuers.get(g.iss);
     const st = iss ? await iss.grantStatus(g.grantId, this.opts.policy.connect.mcp) : { active: false };
     if (!st.active) return { active: false, why: "the authorization server says the grant is not active" };
     if (st.sub !== g.sub || st.act?.sub !== g.agent || st.cnf?.jkt !== g.jkt) return { active: false, why: "the grant status names a different person, agent or key" };
-    return { active: true };
+    // SPEC §7: what the grant allows now (the person may have changed it at their AS since the last token).
+    const events = Object.assign({}, ...(st.authorization_details ?? []).filter((d) => d.type === "agent-policy").map((d) => d.events ?? {}));
+    return { active: true, events };
   }
 
   // --- SPEC §7 site revocation endpoint ---------------------------------------------------------------

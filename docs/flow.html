@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agent Policy v5: the flow</title>
+<title>Agent Policy v6: the flow</title>
 <style>
   body{margin:0 auto;max-width:960px;padding:16px;background:var(--background,#fff);color:var(--foreground,#171717);font-family:var(--font-sans,system-ui,sans-serif)}
   svg{width:100%;height:auto;display:block}
@@ -25,7 +25,7 @@
   .legend span{display:inline-flex;align-items:center;gap:8px}
   .sw{width:22px;height:12px;border-radius:3px;background:var(--card,#fafafa);display:inline-block}
 </style></head><body>
-<h1 style="font-size:20px;margin:4px 0">Agent Policy (agent-policy/0.6): one booking, one cancellation</h1>
+<h1 style="font-size:20px;margin:4px 0">Agent Policy (agent-policy/0.7): one booking, one cancellation</h1>
 <p style="font-size:13px;color:var(--muted-foreground,#666);margin:0 0 12px">Steps 1–10: a gold member's agent books with the person's approval.
 Steps 11–16: the site sends a cancellation to the private inbox for this grant; the offers go to the person on one card, and picking one is the approval.
 See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README.md">README.md</a>.</p>
@@ -126,7 +126,7 @@ See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README
   <!-- 11 event -->
   <circle class="n" cx="22" cy="676" r="10"/><text class="nt" x="22" y="680">11</text>
   <line class="mb" x1="638" y1="680" x2="257" y2="680"/>
-  <text class="lb" x="447" y="672">event: EA100 cancelled + 2 offers (price, hold, facts)</text>
+  <text class="lb" x="447" y="672">event: EA100 cancelled + 2 offers (price, hold, facts incl. original values)</text>
   <text class="hs" x="447" y="696">grant status checked first (by grant id) · signed by the site · to this grant's private inbox · retried until acked</text>
 
   <!-- 12 agent checks -->
@@ -142,12 +142,12 @@ See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README
   <circle class="n" cx="22" cy="830" r="10"/><text class="nt" x="22" y="834">13</text>
   <line class="mb" x1="255" y1="834" x2="638" y2="834"/>
   <text class="lb" x="447" y="826">rebook EA104 + Agent-Policy-Offer (signed)</text>
-  <text class="hs" x="447" y="850">any one offer of the event starts the card</text>
+  <text class="hs" x="447" y="850">any one offer starts the card · it lists every offer that can run (≥ 2 min left on its hold)</text>
   <text class="lr" x="760" y="852">✕ reused or changed → offer_invalid</text>
   <!-- 14 one card with choices -->
   <circle class="n" cx="22" cy="884" r="10"/><text class="nt" x="22" y="888">14</text>
   <line class="mb" x1="638" y1="888" x2="82" y2="888"/>
-  <text class="lb" x="360" y="880">one card: "EA100 cancelled: EA104 or EA210?" (push)</text>
+  <text class="lb" x="360" y="880">one card: "EA100 cancelled: EA104 or EA210?" (push) · spend held while open</text>
   <line class="m" x1="80" y1="912" x2="638" y2="912"/>
   <text class="l" x="360" y="928">picks EA104 with a passkey: the pick is the approval (one touch)</text>
   <!-- 15 proof + retry -->
@@ -163,7 +163,7 @@ See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README
   <text class="hs" x="728" y="1050">site records: the person decided</text>
   <!-- other paths -->
   <rect class="chk" x="40" y="1084" width="850" height="116" rx="8"/>
-  <text class="ct" x="54" y="1104">Days later, after her 15-minute token has expired: the site checks the grant by grant id (grant status), not the token, so events still arrive.</text>
+  <text class="ct" x="54" y="1104">Days later, after her token has expired: the site checks the grant (grant status, as a registered client); an offer still arrives, and the agent refreshes (key-bound, DPoP) to act on it.</text>
   <text class="ct" x="54" y="1124">Next time, inside her rule (same day, same airport, ≤ 2 h later, free): the agent sends Agent-Policy-Accept: auto, no card;</text>
   <text class="ct" x="54" y="1142">the gateway checks the rule in her token against the offer's facts itself, and records that her rule decided.</text>
   <text class="ct" x="54" y="1162">A paid offer (an upgrade for $150) is never accepted automatically: auto_accept_not_allowed, so it goes to the person.</text>

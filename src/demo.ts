@@ -1,12 +1,13 @@
 // npm run demo [-- --confirm=auto|prompt] [-- --consent=yes|no]
 //
-// An airline day with Agent Policy (agent-policy/0.6) at Example Air, printing each step:
+// An airline day with Agent Policy (agent-policy/0.7) at Example Air, printing each step:
 //   Alice, a gold Example Air Miles member, has her agent book a flight and change her seat with no prompt.
 //   Example Air then reaches her agent at the private inbox it made for this grant: a cancellation whose
 //   offers go to her (she picks one on Example Air's card: one touch), a second one her own conditions let
 //   the agent accept alone, a diversion outside those conditions (back to her), a paid upgrade the site
-//   refuses to let the agent accept alone, and a gate change that still arrives after her first access
-//   token has expired (the site checks the grant, not the token). Carol is not a member, and her agent is
+//   refuses to let the agent accept alone, and a free upgrade that arrives after her access token has
+//   expired (the site checks the grant, not the token; the agent refreshes with its key-bound refresh token
+//   and accepts). Carol is not a member, and her agent is
 //   refused an upgrade. Alice disconnects: the grant is revoked and the inbox closes, so the site stops.
 import { createInterface } from "node:readline/promises";
 import { createHash } from "node:crypto";
@@ -340,21 +341,30 @@ async function main() {
     agent.localAutoCheck = true;
     info("(request_upgrade lists for $200; the offer's binding price replaced the quote)");
 
-    step("16 minutes later: Alice's first access token has expired. A gate change still reaches her agent");
+    step("16 minutes later: Alice's access token has expired. A free upgrade to first arrives, and her agent can still take it");
     const firstToken = agent.token!;
     tokenClock.advance(16 * 60_000); // the demo moves the token clock (ASes and gateway) forward instead of waiting
-    const introspected = (await (await fetch(`${stack.memberAuthUrl}/oauth/introspect`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: firstToken }) })).json()) as any;
-    info(`introspection of her first token (exp ${new Date(Number(decodeJwt(firstToken).exp) * 1000).toISOString().slice(11, 16)} UTC): active=${introspected.active}; a site that checked the token would stop here`);
-    const gs = (await (await fetch(`${stack.memberAuthUrl}/oauth/grant-status`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ grant_id: agent.grantId, resource: policy.connect.mcp }) })).json()) as any;
-    info(`grant status for ${agent.grantId} (by grant id, not token): active=${gs.active} sub=${gs.sub} cnf.jkt=${String(gs.cnf?.jkt).slice(0, 8)}…`);
-    const late = await stack.site.publish("user:alice", "flight.gate_change", { summary: "EA106 now leaves from gate C3", flight: "EA106" });
+    const introspected = await stack.site.clientPost(stack.memberAuthUrl, "/oauth/introspect", { token: firstToken });
+    info(`introspection of her token (exp ${new Date(Number(decodeJwt(firstToken).exp) * 1000).toISOString().slice(11, 16)} UTC): active=${introspected.active}; a site that checked the token would stop here`);
+    const gs = await stack.site.clientPost(stack.memberAuthUrl, "/oauth/grant-status", { grant_id: agent.grantId, resource: policy.connect.mcp });
+    info(`grant status for ${agent.grantId}, asked by Example Air as a registered client (private_key_jwt): active=${gs.active}, events=${Object.keys(gs.authorization_details[0].events).join(", ")}`);
+    agent.onRefresh = (why) => info(`[agent] ${why}: DPoP proof signed by key ${key.jkt.slice(0, 8)}…, the key the refresh token is bound to`);
+    await stack.site.publish("user:alice", "upgrade.available", {
+      summary: `First has a free seat on ${now.flight_id}`,
+      offers: [
+        {
+          action: "request_upgrade",
+          args: { booking_id: booking.id },
+          price: { amount: 0, currency: "USD" },
+          facts: { cabin: "first", flight: now.flight_id },
+          display: { summary: `Upgrade ${booking.id} to first, free` },
+        },
+      ],
+    });
     await agent.idle();
-    ok(`delivered (${late.sent.length} sent, ${late.skipped.length} skipped): the site checked the grant, not the token, so events outlive the 15-minute token`);
-    const stale = await expectRefusal(() => agent.call("change_seat", { booking_id: booking.id, seat: "2C" }));
-    info(`calls still need a live token (${stale.body.reason}); the agent gets a new one from the same grant and carries on`);
-    await agent.refreshToken();
-    const seat2 = await agent.call("change_seat", { booking_id: booking.id, seat: "2C" });
-    ok(`${seat2.id} is now seat ${seat2.seat}, with a new token from grant ${decodeJwt(agent.token!).grant_id}`);
+    agent.onRefresh = undefined;
+    ok(`delivered after the token expired, and accepted under her free-upgrade rule with a new token from grant ${decodeJwt(agent.token!).grant_id}`);
+    info("an agent that asks for events must hold a key-bound refresh token (offline access); the AS refuses events without it");
 
     part("Carol, who is not a member");
     personName = "Carol";
@@ -420,6 +430,8 @@ async function main() {
 
     step("Key compromise: the operator removes the key from its Web Bot Auth directory");
     stack.unpublishKey(key.jkt);
+    info("sites may cache the directory for its max-age (60 s here); once that has passed (the demo skips ahead):");
+    stack.site.gateway.expireDirectoryCache();
     await expectRefusal(() => agent.call("search_flights", { from: "SFO", to: "JFK" }));
   } catch (e) {
     if (e instanceof PolicyRefused) refused(e);

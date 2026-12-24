@@ -34,7 +34,7 @@ export interface Rule {
 }
 
 export interface AgentPolicy {
-  spec: "agent-policy/0.6";
+  spec: "agent-policy/0.7";
   site: { name: string; origin: string };
   connect: { mcp: string; protected_resource_metadata: string };
   identity: {
@@ -61,7 +61,7 @@ export interface AgentPolicy {
 export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy["defaults"]["unsigned"] } = {}): AgentPolicy {
   const usd = (amount: number) => ({ amount, currency: "USD", per: "transaction" as const });
   return {
-    spec: "agent-policy/0.6",
+    spec: "agent-policy/0.7",
     site: { name: "Example Air", origin },
 
     connect: {
@@ -166,8 +166,10 @@ export const isLifecycle = (method: string) => LIFECYCLE_METHODS.has(method) || 
 export interface AutoAcceptConditions {
   same_day?: boolean;
   same_destination?: boolean;
-  /** ISO 8601 duration, e.g. "PT2H". */
+  /** ISO 8601 duration, e.g. "PT2H": the new departure at most this long after the original one. */
   max_later?: string;
+  /** ISO 8601 duration: the new arrival at most this long after the original one. */
+  max_arrives_later?: string;
   /** Must be 0 in this version. */
   max_price?: number;
   [site_defined: string]: unknown;
@@ -178,13 +180,29 @@ export interface OfferFacts {
   departs?: string; // ISO 8601 with the departure airport's offset
   arrives?: string;
   destination?: string;
-  later_by?: string; // ISO 8601 duration
+  /** New departure minus original departure (ISO 8601 duration). */
+  later_by?: string;
+  /** New arrival minus original arrival (ISO 8601 duration, 0 if earlier). */
+  arrives_later_by?: string;
   original_departs?: string;
+  original_arrives?: string;
   original_destination?: string;
   [k: string]: unknown;
 }
 
-export const DEFINED_CONDITIONS = ["same_day", "same_destination", "max_later", "max_price"];
+export const DEFINED_CONDITIONS = ["same_day", "same_destination", "max_later", "max_arrives_later", "max_price"];
+
+/**
+ * SPEC §11.4 `same_day`: the local date of `iso`, read in the UTC offset of `reference` (the original
+ * departure's, i.e. the original departure airport's), so an offer from another airport is compared on the
+ * day the person was going to travel.
+ */
+export function localDateIn(iso: string, reference: string): string {
+  const off = /([+-])(\d{2}):(\d{2})$|Z$/.exec(reference);
+  if (!off) throw new Error(`no UTC offset in ${reference}`);
+  const minutes = off[0] === "Z" ? 0 : (off[1] === "-" ? -1 : 1) * (Number(off[2]) * 60 + Number(off[3]));
+  return new Date(Date.parse(iso) + minutes * 60_000).toISOString().slice(0, 10);
+}
 
 /** ISO 8601 duration (days, hours, minutes, seconds: what offers use) to milliseconds. */
 export function durationMs(d: string): number {
@@ -219,10 +237,14 @@ export function autoAcceptFailures(
   if (unknown.length) why.push(`unknown condition ${unknown.join(", ")}`);
   if (offer.price.amount !== 0) why.push(`the offer costs ${offer.price.amount} ${offer.price.currency}; paid offers always go to the person`);
   const f = offer.facts ?? {};
-  const day = (iso?: string) => iso?.slice(0, 10); // SPEC §11.4: the local date, in the departure airport's own offset
   if (conditions.same_day) {
     if (!f.departs || !f.original_departs) why.push("same_day: the offer's facts need departs and original_departs");
-    else if (day(f.departs) !== day(f.original_departs)) why.push(`not the same day (${day(f.departs)}, was ${day(f.original_departs)})`);
+    else {
+      // SPEC §11.4: both dates read in the original departure airport's offset.
+      const was = localDateIn(f.original_departs, f.original_departs);
+      const now = localDateIn(f.departs, f.original_departs);
+      if (now !== was) why.push(`not the same day (${now}, was ${was})`);
+    }
   }
   if (conditions.same_destination) {
     if (!f.destination || !f.original_destination) why.push("same_destination: the offer's facts need destination and original_destination");
@@ -232,6 +254,14 @@ export function autoAcceptFailures(
     try {
       if (!f.later_by) why.push("max_later: the offer does not say how much later it is");
       else if (durationMs(f.later_by) > durationMs(String(conditions.max_later))) why.push(`${f.later_by} later, more than ${conditions.max_later}`);
+    } catch (e) {
+      why.push((e as Error).message);
+    }
+  }
+  if (conditions.max_arrives_later !== undefined) {
+    try {
+      if (!f.arrives_later_by) why.push("max_arrives_later: the offer does not say how much later it arrives");
+      else if (durationMs(f.arrives_later_by) > durationMs(String(conditions.max_arrives_later))) why.push(`arrives ${f.arrives_later_by} later, more than ${conditions.max_arrives_later}`);
     } catch (e) {
       why.push((e as Error).message);
     }
