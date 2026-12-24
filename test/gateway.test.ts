@@ -1,6 +1,6 @@
-// Gateway checks against SPEC.md (agent-policy/0.5): signature profile, token, binding, permit, limits,
+// Gateway checks against SPEC.md (agent-policy/0.6): signature profile, token, binding, permit, limits,
 // confirmation, revocation, refusal delivery, the well-known files, members (§10) and events (§11).
-import { test, before, after, describe } from "node:test";
+import { test, before, after, beforeEach, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -14,11 +14,14 @@ import { MEDIA_KINDS } from "../src/site.ts";
 import { EventOutbox, type SiteEvent } from "../src/events.ts";
 import type { ConfirmRequest } from "../src/auth-server.ts";
 import { autoAcceptFailures, durationMs, isoDuration } from "../src/policy.ts";
+import { tokenClock } from "../src/clock.ts";
 
 type Stack = Awaited<ReturnType<typeof startStack>>;
 let stack: Stack;
 let approvals: ConfirmRequest[] = [];
 let answer = true;
+/** On a card with choices (SPEC §11.4), which offer the person picks; unset: `answer` (true takes the only choice). */
+let pick: ((r: ConfirmRequest) => string | undefined) | undefined;
 let gate: Promise<void> = Promise.resolve();
 
 before(async () => {
@@ -26,10 +29,11 @@ before(async () => {
     approve: async (r) => {
       approvals.push(r);
       await gate;
-      return answer;
+      return pick ? (pick(r) ?? false) : answer;
     },
   });
 });
+const choicesOn = (r: ConfirmRequest) => r.authorization_details[0].display.choices ?? [];
 after(() => stack.close());
 
 const BOOK: GrantRequest = {
@@ -170,6 +174,41 @@ describe("well-known files (SPEC §1, §2, §8, §11.1)", () => {
     assert.deepEqual(durationMs("P1DT0H"), 86_400_000);
     assert.equal(isoDuration(durationMs("PT5H40M")), "PT5H40M");
     assert.throws(() => durationMs("2h"));
+  });
+
+  test("v5: same_day and same_destination are checked from the offer alone, against original_departs / original_destination", () => {
+    const rule = { same_day: true, same_destination: true };
+    const free = { amount: 0, currency: "USD" };
+    const was = { original_departs: "2027-01-15T08:30-08:00", original_destination: "JFK" };
+    assert.deepEqual(autoAcceptFailures(rule, { price: free, facts: { departs: "2027-01-15T14:10-08:00", destination: "JFK", ...was } }), []);
+    // "day" is the local date at the departure airport: 23:30 in San Francisco is still the 15th (UTC says the 16th)
+    assert.deepEqual(autoAcceptFailures(rule, { price: free, facts: { departs: "2027-01-15T23:30-08:00", destination: "JFK", ...was } }), []);
+    assert.deepEqual(autoAcceptFailures(rule, { price: free, facts: { departs: "2027-01-16T07:00-08:00", destination: "EWR", ...was } }), [
+      "not the same day (2027-01-16, was 2027-01-15)",
+      "not the same destination (EWR, was JFK)",
+    ]);
+    // without the original values there is nothing to compare with: fail closed
+    assert.deepEqual(autoAcceptFailures(rule, { price: free, facts: { departs: "2027-01-15T14:10-08:00", destination: "JFK" } }), [
+      "same_day: the offer's facts need departs and original_departs",
+      "same_destination: the offer's facts need destination and original_destination",
+    ]);
+  });
+
+  test("v5: SPEC.md is agent-policy/0.6 and its cross-references resolve (sections, and the §4.2 steps §10 points at)", () => {
+    const spec = readFileSync(new URL("../SPEC.md", import.meta.url), "utf8");
+    assert.match(spec, /"spec": "agent-policy\/0\.6"/);
+    const sections = new Set([...spec.matchAll(/^#{2,3} (\d+(?:\.\d+)?)[. ]/gm)].map((m) => m[1]));
+    const missing = [...spec.matchAll(/§(\d+(?:\.\d+)?)/g)].map((m) => m[1]).filter((r) => !sections.has(r));
+    assert.deepEqual([...new Set(missing)], []);
+    // §4.2's numbered steps, and every "§4.2 step N" that names one
+    const precedence = /### 4\.2 Precedence\n([\s\S]*?)\n\n/.exec(spec)![1].split("\n").filter((l) => /^\d+\. /.test(l));
+    assert.match(precedence[0], /Rate limits/);
+    const stepRefs = [...spec.matchAll(/§4\.2 step (\d+)/g)].map((m) => Number(m[1]));
+    assert.ok(stepRefs.length > 0);
+    for (const n of stepRefs) assert.ok(n >= 1 && n <= precedence.length, `§4.2 step ${n}`);
+    const tenth = /## 10\.[\s\S]*?## 11\./.exec(spec)![0];
+    const limitStep = Number(/own limits in the token \(§4\.2 step (\d+)\)/.exec(tenth)![1]);
+    assert.match(precedence[limitStep - 1], /person's own limits/);
   });
 
   test("Web Bot Auth keyid and the token's cnf.jkt are the same RFC 7638 thumbprint", async () => {
@@ -446,6 +485,31 @@ describe("permit (SPEC §4.2, §4.4) and refusal delivery (§6)", () => {
     assert.equal(e?.body.reason, "rate_limited");
     assert.equal(e?.status, 429);
     assert.ok(Number(e?.body.retry_after) > 0);
+  });
+
+  test("v5: rate limits come first: refused calls count, and a call over the rate is refused before introspection", async () => {
+    const agent = await newAgent({ connect: false });
+    await agent.requestToken(newUser(), BOOK, stack.authUrl);
+    const realFetch = globalThis.fetch;
+    let introspections = 0;
+    globalThis.fetch = ((input: any, init?: any) => {
+      if (String(input).endsWith("/oauth/introspect")) introspections++;
+      return realFetch(input, init);
+    }) as typeof fetch;
+    try {
+      // 120/min with a person: every call is refused in-band (cancel_booking is not in the token), and still counts
+      for (let i = 0; i < 120; i++) {
+        const r = await rawPost(agent, rpc("tools/call", { name: "cancel_booking", arguments: { booking_id: "BK0001" } }, i));
+        assert.equal(r.result.structuredContent.agent_policy_refusal.reason, "action_not_allowed");
+      }
+      assert.equal(introspections, 120);
+      const e = await refusal(() => rawPost(agent, rpc("tools/call", { name: "search_flights", arguments: { from: "SFO", to: "JFK" } }, 999)));
+      assert.equal(e.body.reason, "rate_limited");
+      assert.equal(e.status, 429);
+      assert.equal(introspections, 120); // refused before the AS was asked
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 });
 
@@ -775,6 +839,10 @@ describe("events and offers (SPEC §11)", () => {
   });
   const AUTO = TRAVEL({ "flight.disruption": { auto_accept: { rebook: RULE } }, "flight.gate_change": {} });
   const ASK = TRAVEL({ "flight.disruption": {}, "upgrade.available": {} });
+  beforeEach(() => {
+    pick = undefined;
+    answer = true;
+  });
 
   /** A gold member with a booking on EA100. */
   async function traveller(details: GrantRequest = AUTO, { tier = "gold" } = {}) {
@@ -808,7 +876,7 @@ describe("events and offers (SPEC §11)", () => {
 
   test("an event carries expires, and each offer a binding price, hold_until (the event type's hold) and facts", async () => {
     const { agent, booking } = await traveller(ASK);
-    agent.askPerson = async () => undefined;
+    agent.offerHandling = "hold";
     const before = Date.now();
     const r = await cancelEA100(agent, booking);
     const ev = r.events[0];
@@ -831,43 +899,65 @@ describe("events and offers (SPEC §11)", () => {
     assert.equal(ev.offers![1].facts.later_by, "PT22H30M");
   });
 
-  test("by default every offer goes to the person: she picks one and approves it, and the acceptance carries her proof", async () => {
+  test("v5 one touch: every offer goes to the person on one card listing the event's offers; her pick is the approval", async () => {
     const { agent, booking } = await traveller(ASK);
-    const asked: string[][] = [];
-    agent.askPerson = async (_ev, offers, whyNot) => {
-      asked.push(offers.map((o) => o.display.summary));
+    const told: string[][] = [];
+    agent.onAsk = (_ev, offers, whyNot) => {
+      told.push(offers.map((o) => o.display.summary));
       assert.deepEqual(Object.values(whyNot).map((w) => w[0]), ["the person set no auto_accept rule for this action", "the person set no auto_accept rule for this action"]);
-      return offers[1].offer_id; // tomorrow's flight with the hotel
     };
+    pick = (r) => choicesOn(r).find((ch) => /EA210/.test(ch.summary))?.offer_id; // tomorrow's flight with the hotel
     approvals = [];
     await cancelEA100(agent, booking);
-    assert.equal(asked.length, 1);
-    assert.match(asked[0][1], /EA210 to JFK, tomorrow/);
+    assert.equal(told.length, 1); // the agent only told her; it asked nothing
+    assert.match(told[0][1], /EA210 to JFK, tomorrow/);
     const rec = agent.events[0];
     assert.equal(rec.outcome, "accepted-after-asking");
     assert.equal(stack.site.store.bookings.get(booking.id)!.flight_id, "EA210");
-    // the site's confirmation card was the offer's
+    // one card, one touch: it listed both offers, and the person picked on it
     assert.equal(approvals.length, 1);
-    assert.match(approvals[0].binding_message, /EA210/);
-    assert.ok(approvals[0].authorization_details[0].display.items.some((i) => i.label === "Offer" && i.value === rec.offer!.offer_id));
+    const card = approvals[0].authorization_details[0].display;
+    assert.deepEqual(card.choices!.map((ch) => ch.summary.split(",")[0]), ["Rebook on EA104 to JFK", "Rebook on EA210 to JFK"]);
+    assert.match(approvals[0].binding_message, /EA100 cancelled: choose one of 2/);
+    assert.equal(card.choices![1].offer_id, rec.offer!.offer_id);
     // the site recorded who decided, with the proof
     const kept = stack.site.gateway.offers.get(rec.offer!.offer_id)!;
     assert.equal(kept.accepted!.how, "person");
     assert.equal((kept.accepted as any).proof_jti, rec.proofJti);
+    // the offer she did not pick is still open, and was not used
+    assert.equal(offersFor(booking.id).find((o) => o.offer_id !== rec.offer!.offer_id)!.used, false);
   });
 
-  test("the person says no to every offer, or denies on the card: nothing is done", async () => {
+  test("v5 one touch: while the card is pending, a call with the event's other offer gets the same confirmation", async () => {
     const { agent, booking } = await traveller(ASK);
-    agent.askPerson = async () => undefined;
+    agent.offerHandling = "hold";
+    await cancelEA100(agent, booking);
+    const [o104, o210] = offersFor(booking.id);
+    let release!: () => void;
+    gate = new Promise((r) => (release = r));
+    approvals = [];
+    try {
+      const a = await accept(agent, o104);
+      const b = await accept(agent, o210);
+      assert.equal(a.body.reason, "needs_confirmation");
+      assert.equal(b.body.reason, "needs_confirmation");
+      assert.equal(a.body.confirmation!.id, b.body.confirmation!.id);
+      assert.equal(approvals.length, 1);
+    } finally {
+      release();
+      gate = Promise.resolve();
+    }
+  });
+
+  test("the person says no on the card (no pick, or denies): nothing is done", async () => {
+    const { agent, booking } = await traveller(ASK);
+    pick = () => undefined; // closes the card without picking
     await cancelEA100(agent, booking);
     assert.equal(agent.events[0].outcome, "declined-by-person");
-    agent.askPerson = async (_e, offers) => offers[0].offer_id;
+    assert.equal(agent.events[0].detail, "confirmation denied");
+    pick = undefined;
     answer = false;
-    try {
-      await cancelEA100(agent, booking);
-    } finally {
-      answer = true;
-    }
+    await cancelEA100(agent, booking);
     assert.equal(agent.events[1].outcome, "declined-by-person");
     assert.equal(agent.events[1].detail, "confirmation denied");
     assert.equal(stack.site.store.bookings.get(booking.id)!.flight_id, "EA100");
@@ -892,7 +982,8 @@ describe("events and offers (SPEC §11)", () => {
     const tight = TRAVEL({ "flight.disruption": { auto_accept: { rebook: { same_day: true, same_destination: true, max_later: "PT2H", max_price: 0 } } } });
     const { agent, booking } = await traveller(tight);
     let reasons: Record<string, string[]> = {};
-    agent.askPerson = async (_e, _o, why) => ((reasons = why), undefined);
+    agent.onAsk = (_e, _o, why) => void (reasons = why);
+    pick = () => undefined;
     await cancelEA100(agent, booking);
     assert.equal(agent.events[0].outcome, "declined-by-person");
     assert.equal(agent.events[0].autoRefusal, undefined); // the agent's own check sent it to the person
@@ -908,7 +999,7 @@ describe("events and offers (SPEC §11)", () => {
     assert.deepEqual(Object.values(reasons), [["not the same destination (EWR, was JFK)", "PT7H30M later, more than PT2H"]]);
     // with localAutoCheck off the agent tries, is refused, and then asks the person
     agent.localAutoCheck = false;
-    agent.askPerson = async (_e, offers) => offers[0].offer_id;
+    pick = undefined;
     await cancelEA100(agent, booking, ["EA120"]);
     const last = agent.events.at(-1)!;
     assert.equal(last.autoRefusal!.reason, "auto_accept_not_allowed");
@@ -924,14 +1015,14 @@ describe("events and offers (SPEC §11)", () => {
       [{ same_day: true, max_price: 50 }, /max_price must be 0/],
     ] as const) {
       const { agent, booking } = await traveller(TRAVEL({ "flight.disruption": rule ? { auto_accept: { rebook: rule as any } } : {} }));
-      agent.askPerson = async () => undefined;
+      agent.offerHandling = "hold";
       await cancelEA100(agent, booking);
       const e = await accept(agent, offersFor(booking.id)[0], { auto: "auto" });
       assert.equal(e.body.reason, "auto_accept_not_allowed", JSON.stringify(rule));
       assert.match(e.body.detail, why);
     }
     const { agent, booking } = await traveller();
-    agent.askPerson = async () => undefined;
+    agent.offerHandling = "hold";
     await cancelEA100(agent, booking, ["EA210"]);
     assert.match((await accept(agent, offersFor(booking.id)[0], { auto: "yes" })).body.detail, /must be "auto"/);
     // Accept with no offer
@@ -943,7 +1034,7 @@ describe("events and offers (SPEC §11)", () => {
     const { user, agent, booking } = await traveller(TRAVEL({ "upgrade.available": { auto_accept: { request_upgrade: { max_price: 0 } } } }));
     agent.localAutoCheck = false; // leave the check to the gateway
     const asked: number[] = [];
-    agent.askPerson = async (_e, offers) => (asked.push(offers[0].price.amount), offers[0].offer_id);
+    agent.onAsk = (_e, offers) => void asked.push(offers[0].price.amount);
     approvals = [];
     await stack.site.publish(user, "upgrade.available", { summary: "Premium has space", offers: [upgradeOffer(booking.id, 150)] });
     await agent.idle();
@@ -968,7 +1059,6 @@ describe("events and offers (SPEC §11)", () => {
     const { user, agent, booking } = await traveller(
       TRAVEL({ "upgrade.available": {} }, { ...BOOK.limits, request_upgrade: { amount: 100, currency: "USD", per: "transaction" } }),
     );
-    agent.askPerson = async (_e, offers) => offers[0].offer_id;
     approvals = [];
     await stack.site.publish(user, "upgrade.available", { summary: "Premium has space", offers: [upgradeOffer(booking.id, 150)] });
     await agent.idle();
@@ -980,7 +1070,7 @@ describe("events and offers (SPEC §11)", () => {
 
   test("the proof is bound to the offer: an offer's proof cannot run the plain call, and a plain proof cannot accept an offer", async () => {
     const { agent, booking } = await traveller(ASK);
-    agent.askPerson = async () => undefined;
+    agent.offerHandling = "hold";
     await cancelEA100(agent, booking, ["EA104"]);
     const [o] = offersFor(booking.id);
     const asked = await accept(agent, o);
@@ -1000,6 +1090,44 @@ describe("events and offers (SPEC §11)", () => {
     agent.offer = o.offer_id;
     agent.confirmation = status.proof;
     assert.equal((await agent.call("rebook", o.args)).flight_id, "EA104");
+  });
+
+  test("v5: the proof's offer_id is the person's pick; sent with the event's other offer it is confirmation_mismatch", async () => {
+    const { agent, booking } = await traveller(ASK);
+    agent.offerHandling = "hold";
+    await cancelEA100(agent, booking);
+    const [o104, o210] = offersFor(booking.id);
+    pick = (r) => choicesOn(r)[1].offer_id; // EA210
+    const asked = await accept(agent, o104); // the agent may start with any offer of the event
+    assert.equal(asked.body.reason, "needs_confirmation");
+    const status = await agent.waitForConfirmation(asked.body.confirmation!.status_url, 10);
+    assert.equal(status.status, "approved");
+    assert.equal(status.offer_id, o210.offer_id);
+    const claims = decodeJwt(status.proof!);
+    assert.equal(claims.offer_id, o210.offer_id);
+    assert.equal(claims.action, "rebook");
+    assert.equal(claims.args_sha256, argsHash(o210.args));
+    const wrong = await accept(agent, o104, { proof: status.proof });
+    assert.equal(wrong.body.reason, "confirmation_mismatch");
+    agent.offer = o210.offer_id;
+    agent.confirmation = status.proof;
+    assert.equal((await agent.call("rebook", o210.args)).flight_id, "EA210");
+  });
+
+  test("v5: a confirmation and its proof never outlive the earliest hold_until on the card", async () => {
+    const { agent, booking } = await traveller(ASK);
+    agent.offerHandling = "hold";
+    await cancelEA100(agent, booking);
+    const [o104, o210] = offersFor(booking.id);
+    o104.hold_until = new Date(Date.now() + 40_000).toISOString();
+    o210.hold_until = new Date(Date.now() + 20_000).toISOString(); // the earliest hold on the card
+    pick = (r) => choicesOn(r)[0].offer_id; // EA104
+    const asked = await accept(agent, o104);
+    assert.ok(Date.parse(asked.body.confirmation!.expires) <= Date.parse(o210.hold_until));
+    const status = await agent.waitForConfirmation(asked.body.confirmation!.status_url, 10);
+    const exp = Number(decodeJwt(status.proof!).exp) * 1000;
+    assert.ok(exp <= Date.parse(o104.hold_until), "proof exp after the hold"); // 40 s, not the usual 5 minutes
+    assert.ok(exp > Date.now());
   });
 
   test("offer_invalid: reused, changed arguments, past hold_until, another grant, or an action the event type's offers don't lead to", async () => {
@@ -1139,6 +1267,37 @@ describe("events and offers (SPEC §11)", () => {
     const r = await stack.site.publish(user, "flight.gate_change", { summary: "EA100 gate B12" });
     assert.deepEqual(r.sent, []);
     assert.equal(r.skipped[0].why, "the authorization server says the grant is not active");
+  });
+
+  test("v5: events outlive the access token: once it expires the site checks the grant by grant_id and still delivers; revoked, it stops", async () => {
+    const user = newUser();
+    const agent = await newAgent();
+    const token = await agent.requestToken(user, { actions: ["book_flight"], events: { "flight.gate_change": {} } }, stack.authUrl);
+    await agent.call("search_flights", { from: "SFO", to: "JFK" }); // the site sees the grant
+    const post = async (path: string, body: unknown) =>
+      (await fetch(`${stack.authUrl}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json() as Promise<any>;
+    tokenClock.advance(16 * 60_000); // the 15-minute token has expired
+    try {
+      assert.equal((await post("/oauth/introspect", { token })).active, false); // a token check would stop events here
+      const st = await post("/oauth/grant-status", { grant_id: agent.grantId, resource: agent.policy!.connect.mcp });
+      assert.deepEqual(st, { active: true, grant_id: agent.grantId, sub: user, act: { sub: stack.operatorUrl }, cnf: { jkt: agent.key.jkt }, resource: agent.policy!.connect.mcp });
+      // the AS answers only about grants for the resource that asks
+      assert.deepEqual(await post("/oauth/grant-status", { grant_id: agent.grantId, resource: "https://elsewhere.example/mcp" }), { active: false });
+      const r = await stack.site.publish(user, "flight.gate_change", { summary: "EA100 gate B12" });
+      await agent.idle();
+      assert.equal(r.sent.length, 1);
+      assert.equal(r.sent[0].delivered, true);
+      assert.equal(agent.events.at(-1)!.outcome, "notified");
+      // calls still need a live token
+      assert.equal(await attempt(() => agent.call("book_flight", { flight_id: "EA100" })), "invalid_token");
+      // revoked at the AS (the expired token still names its grant): the next delivery is not sent
+      await fetch(`${stack.authUrl}/oauth/revoke`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token }) });
+      const r2 = await stack.site.publish(user, "flight.gate_change", { summary: "EA100 gate B14" });
+      assert.deepEqual(r2.sent, []);
+      assert.equal(r2.skipped[0].why, "the authorization server says the grant is not active");
+    } finally {
+      tokenClock.reset();
+    }
   });
 });
 

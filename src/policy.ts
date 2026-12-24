@@ -34,7 +34,7 @@ export interface Rule {
 }
 
 export interface AgentPolicy {
-  spec: "agent-policy/0.5";
+  spec: "agent-policy/0.6";
   site: { name: string; origin: string };
   connect: { mcp: string; protected_resource_metadata: string };
   identity: {
@@ -61,7 +61,7 @@ export interface AgentPolicy {
 export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy["defaults"]["unsigned"] } = {}): AgentPolicy {
   const usd = (amount: number) => ({ amount, currency: "USD", per: "transaction" as const });
   return {
-    spec: "agent-policy/0.5",
+    spec: "agent-policy/0.6",
     site: { name: "Example Air", origin },
 
     connect: {
@@ -134,8 +134,8 @@ export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy[
 }
 
 /**
- * Parse "60/min" style rates (`<count>/<sec|min|hour|day>`). SPEC §1 shows only values; what each rate is
- * counted per comes from §4.2 (unsigned: per IP; signed: per key; with a person: per (person, key)).
+ * Parse "60/min" style rates (`<count>/<sec|min|hour|day>`, SPEC §1). What each rate is counted per comes
+ * from §4.2 step 1 (unsigned: per IP; signed: per key; with a person: per (person, key)).
  */
 export function parseRate(rate: string): { count: number; windowMs: number } {
   const m = /^(\d+)\/(sec|min|hour|day)$/.exec(rate);
@@ -173,7 +173,7 @@ export interface AutoAcceptConditions {
   [site_defined: string]: unknown;
 }
 
-/** SPEC §11.2 `facts`. `original_*` are the demo's addition: §11.4 conditions need something to compare with. */
+/** SPEC §11.2 `facts`. `original_departs` / `original_destination` are what `same_day` / `same_destination` compare with (§11.4). */
 export interface OfferFacts {
   departs?: string; // ISO 8601 with the departure airport's offset
   arrives?: string;
@@ -219,13 +219,13 @@ export function autoAcceptFailures(
   if (unknown.length) why.push(`unknown condition ${unknown.join(", ")}`);
   if (offer.price.amount !== 0) why.push(`the offer costs ${offer.price.amount} ${offer.price.currency}; paid offers always go to the person`);
   const f = offer.facts ?? {};
-  const day = (iso?: string) => iso?.slice(0, 10); // the local date, in the airport's own offset
+  const day = (iso?: string) => iso?.slice(0, 10); // SPEC §11.4: the local date, in the departure airport's own offset
   if (conditions.same_day) {
-    if (!f.departs || !f.original_departs) why.push("same_day: the offer does not say when it departs");
+    if (!f.departs || !f.original_departs) why.push("same_day: the offer's facts need departs and original_departs");
     else if (day(f.departs) !== day(f.original_departs)) why.push(`not the same day (${day(f.departs)}, was ${day(f.original_departs)})`);
   }
   if (conditions.same_destination) {
-    if (!f.destination || !f.original_destination) why.push("same_destination: the offer does not say where it goes");
+    if (!f.destination || !f.original_destination) why.push("same_destination: the offer's facts need destination and original_destination");
     else if (f.destination !== f.original_destination) why.push(`not the same destination (${f.destination}, was ${f.original_destination})`);
   }
   if (conditions.max_later !== undefined) {

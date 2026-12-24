@@ -99,6 +99,8 @@ function trustedIssuer(issuer: string): TrustedIssuer {
     issuer,
     keys: createRemoteJWKSet(new URL(`${issuer}/jwks.json`)),
     introspect: async (token) => (await postJson(`${issuer}/oauth/introspect`, { token })).active === true,
+    // SPEC §7 grant status, by grant_id: still answers after the grant's tokens have expired.
+    grantStatus: async (grantId, resource) => postJson(`${issuer}/oauth/grant-status`, { grant_id: grantId, resource }),
     revoke: async (token) => {
       await fetch(`${issuer}/oauth/revoke`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token }) });
     },
@@ -106,7 +108,10 @@ function trustedIssuer(issuer: string): TrustedIssuer {
       const { auth_req_id, expires_in } = await postJson(`${issuer}/bc-authorize`, r);
       return { authReqId: auth_req_id, expiresIn: expires_in };
     },
-    confirmationStatus: async (id) => ((await (await fetch(`${issuer}/bc-authorize/${id}`)).json()) as any).status,
+    confirmationStatus: async (id) => {
+      const r = (await (await fetch(`${issuer}/bc-authorize/${id}`)).json()) as any;
+      return { status: r.status, choice: r.offer_id };
+    },
   };
 }
 
@@ -142,7 +147,7 @@ export async function createSite(opts: SiteOptions) {
   /**
    * Send an event to every grant of `sub` that asked for this type, at that grant's private inbox
    * (SPEC §11.1). Before each delivery, check the grant is still active: this site's revocation list,
-   * then introspection. Offers are made per grant, bound to `sub`, `grant_id` and the exact arguments.
+   * then the AS's grant status (by grant_id, so it works after the grant's tokens have expired). Offers are made per grant, bound to `sub`, `grant_id` and the exact arguments.
    * `skipGrantCheck` exists only to show what a closed inbox answers (a site MUST NOT skip the check).
    */
   async function publish(
@@ -175,8 +180,10 @@ export async function createSite(opts: SiteOptions) {
         }
       }
       const allowedOffers = policy.events[type].offers ?? [];
+      const event_id = outbox.newEventId();
       const event = outbox.newEvent({
         ...rest,
+        event_id,
         type,
         site: policy.site.origin,
         sub,
@@ -186,10 +193,10 @@ export async function createSite(opts: SiteOptions) {
         offers: offers
           .filter((o) => allowedOffers.includes(o.action))
           .map((o) => {
-            const made = gateway.createOffer({ ...o, eventType: type, sub, grantId: g.grantId });
+            const made = gateway.createOffer({ ...o, eventType: type, eventId: event_id, eventSummary: e.summary, sub, grantId: g.grantId });
             return { offer_id: made.offer_id, action: o.action, args: o.args, price: o.price, hold_until: made.hold_until, facts: o.facts, display: o.display };
           }),
-      } as Omit<SiteEvent, "event_id" | "occurred_at">);
+      } as Omit<SiteEvent, "occurred_at">);
       events.push(event);
       const d = await outbox.deliver(event, inbox);
       if (d.gone) closedInboxes.add(inbox);

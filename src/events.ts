@@ -67,8 +67,12 @@ export class EventOutbox {
     },
   ) {}
 
-  newEvent(e: Omit<SiteEvent, "event_id" | "occurred_at">): SiteEvent {
-    return { event_id: `ev_${randomUUID().slice(0, 8)}`, occurred_at: new Date().toISOString(), ...e } as SiteEvent;
+  newEventId() {
+    return `ev_${randomUUID().slice(0, 8)}`;
+  }
+
+  newEvent(e: Omit<SiteEvent, "event_id" | "occurred_at"> & { event_id?: string }): SiteEvent {
+    return { event_id: this.newEventId(), occurred_at: new Date().toISOString(), ...e } as SiteEvent;
   }
 
   /** POST the event to `inbox` until a 2xx, or until it expires. The same bytes (same event_id) every time. */

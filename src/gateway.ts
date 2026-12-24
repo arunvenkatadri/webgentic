@@ -1,24 +1,28 @@
 // The Agent Policy gateway: sits in front of the MCP endpoint and enforces agent-policy.json.
 //
-// Per HTTP request (`authenticate`; refusals are HTTP 401/429, SPEC §6):
-//   (a) agent    §3.1/§3.2  verify the one Web Bot Auth signature (tag="web-bot-auth"). With a person's
+// Per HTTP request (`authenticate`; refusals are HTTP 401/429, SPEC §6). SPEC §4.2 step 1: each request is
+// counted against its rate as soon as the identity it is counted by is verified, and before anything that
+// costs a network call or the person's attention (introspection, confirmation):
+//   (a) unsigned §4.2       `defaults.unsigned`; rate per IP address, before anything else.
+//   (b) agent    §3.1/§3.2  verify the one Web Bot Auth signature (tag="web-bot-auth"). With a person's
 //                           token it must also cover @method, @target-uri, content-digest, authorization and
 //                           the Agent-Policy-Confirmation / -Offer / -Accept headers when present, carry a
-//                           nonce, and last at most 60 s. 30 s of clock skew is allowed. Unsigned:
-//                           `defaults.unsigned`.
-//   (b) person   §3.3, §7   verify the JWT against one of the trusted issuers (`aud` = MCP resource URI);
-//                           then revocation: this site's own list first, then introspection at the AS. A
-//                           grant revoked at either is `agent_revoked` (in-band, from `permit`). Read actions,
-//                           limits and event choices from `authorization_details`, and `membership` only
-//                           from `members.issuer` (§10).
-//   (c) binding  §3.3       `act.sub` = Signature-Agent, `cnf.jkt` = signing keyid.
-//   (d) rate     §4.2       unsigned per IP, signed per agent key, with a person per (person, key).
+//                           nonce, and last at most 60 s. 30 s of clock skew is allowed.
+//   (c) person   §3.3       verify the JWT locally against one of the trusted issuers (`aud` = MCP resource
+//                           URI). Read actions, limits and event choices from `authorization_details`, and
+//                           `membership` only from `members.issuer` (§10).
+//   (d) binding  §3.3       `act.sub` = Signature-Agent, `cnf.jkt` = signing keyid.
+//   (e) rate     §4.2       signed per agent key, with a person per (person, key).
+//   (f) revoked? §7         this site's own list first, then introspection at the AS. A grant revoked at
+//                           either is `agent_revoked` (in-band, from `permit`).
 // Per JSON-RPC message (`guard`; refusals are MCP tool results or JSON-RPC errors -32040, SPEC §6):
-//   (e) permit   §4         lifecycle always passes; tools/call against `actions`, resources/read against
+//   (g) permit   §4         lifecycle always passes; tools/call against `actions`, resources/read against
 //                           `resources`, the rest against `methods`; precedence §4.2: members §10, the
-//                           token's actions, then the offer (§11.4: person-approved with a proof, or
-//                           automatic within `auto_accept`) or confirmation proof (§5.3), before limits
-//                           (§4.3); then a new confirmation (§5) if one is needed.
+//                           token's actions, tier overrides, then the offer (§11.4: person-approved with a
+//                           proof, or automatic within `auto_accept`) or confirmation proof (§5.3), before
+//                           limits (§4.3); then a new confirmation (§5) if one is needed. An offer's
+//                           confirmation lists every open offer from its event, and the person's pick on
+//                           the card is the approval (§11.4).
 import type { Request, Response, NextFunction } from "express";
 import { generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import { SignJWT, calculateJwkThumbprint, decodeJwt, jwtVerify, type JWK, type JWTVerifyGetKey } from "jose";
@@ -28,7 +32,8 @@ import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { autoAcceptFailures, durationMs, isLifecycle, matchResource, parseRate, type AgentPolicy, type Confirm, type Limit, type OfferFacts, type Rule } from "./policy.ts";
 import { argsHash, contentDigest } from "./keys.ts";
-import type { AgentPolicyDetails, ConfirmRequest, DisplayCard, EventSubscription, Membership } from "./auth-server.ts";
+import { tokenClock } from "./clock.ts";
+import type { AgentPolicyDetails, ConfirmRequest, DisplayCard, DisplayChoice, EventSubscription, Membership } from "./auth-server.ts";
 
 /** SPEC §6. The first four go in HTTP responses; the rest in MCP tool results (or JSON-RPC errors). */
 export type Reason =
@@ -95,16 +100,19 @@ export interface TrustedIssuer {
   keys: JWTVerifyGetKey;
   /** RFC 7662: is the token still active? (SPEC §7) */
   introspect: (token: string) => Promise<boolean>;
+  /** SPEC §7 grant status: is the grant still active? By grant_id, for event deliveries (§11.1). */
+  grantStatus: (grantId: string, resource: string) => Promise<{ active: boolean; sub?: string; act?: { sub?: string }; cnf?: { jkt?: string } }>;
   /** RFC 7009: the site endpoint forwards revocations here (SPEC §7). */
   revoke: (token: string) => Promise<void>;
   /** SPEC §5.5: the site asks the person through their AS (CIBA). */
   startConfirmation: (r: ConfirmRequest) => Promise<{ authReqId: string; expiresIn: number }>;
-  confirmationStatus: (authReqId: string) => Promise<"pending" | "approved" | "denied">;
+  /** `choice`: the offer_id the person picked on a card with choices (SPEC §11.4). */
+  confirmationStatus: (authReqId: string) => Promise<{ status: "pending" | "approved" | "denied"; choice?: string }>;
 }
 
 /**
  * What the gateway learns about a grant from a verified token; the site's events use it (SPEC §11.1).
- * `token` is the latest one seen, kept so the site can introspect before each delivery.
+ * No token is kept: before each delivery the site asks the AS about the grant itself (SPEC §7).
  */
 export interface GrantSeen {
   grantId: string;
@@ -112,7 +120,6 @@ export interface GrantSeen {
   iss: string;
   agent: string;
   jkt: string;
-  token: string;
   events: Record<string, EventSubscription>;
 }
 
@@ -174,8 +181,13 @@ interface Confirmation {
   status: "pending" | "approved" | "denied" | "expired";
   proof?: string;
   display: DisplayCard;
-  /** Set when the person is being asked about an offer (SPEC §11.4); the proof is then bound to it. */
+  /** Set when the person is being asked about an event's offers (SPEC §11.4): the event, and the offers on the card. */
+  eventId?: string;
+  choices?: string[];
+  /** The offer the proof is bound to (SPEC §5.4 `offer_id`): the person's pick. */
   offerId?: string;
+  /** No later than the earliest `hold_until` on the card (SPEC §5.1). */
+  holdUntil?: number;
 }
 
 /** SPEC §11.2 offer, as the site keeps it. */
@@ -183,6 +195,9 @@ export interface Offer {
   offer_id: string;
   /** The event type it was made in: picks the token's `auto_accept` entry (SPEC §11.4). */
   eventType: string;
+  /** The event it was made in: its offers go on one card (SPEC §11.4). */
+  eventId: string;
+  eventSummary: string;
   action: string;
   args: Record<string, unknown>;
   price: { amount: number; currency: string };
@@ -271,14 +286,18 @@ export class Gateway {
         throw new Refusal("invalid_signature", "unsigned requests are refused here (defaults.unsigned: deny); sign with Web Bot Auth");
       }
       caller = { signed: false, ip };
+      this.checkRate(caller); // SPEC §4.2 step 1: per IP, before anything else
     } else {
       caller = { signed: true, ip, ...(await this.verifySignature(req, hasToken)) };
       if (hasToken) caller.principal = await this.verifyPrincipal(req, caller as Signed);
+      // SPEC §4.2 step 1: per key (or per person and key) as soon as that is verified, and before
+      // introspection, so refused and flooding requests count and cost the AS nothing.
+      this.checkRate(caller);
+      if (caller.principal) await this.checkRevoked(caller.principal, caller as Signed);
     }
     caller.proof = req.get(CONFIRMATION_HEADER);
     caller.offer = req.get(OFFER_HEADER);
     caller.accept = req.get(ACCEPT_HEADER);
-    this.checkRate(caller);
     return caller;
   }
 
@@ -362,6 +381,7 @@ export class Gateway {
       ({ payload: claims } = await jwtVerify(token, iss.keys, {
         issuer: iss.issuer,
         audience: this.opts.policy.connect.mcp, // SPEC §3.3: aud = the MCP resource URI
+        currentDate: tokenClock.date(),
       }));
     } catch (err) {
       throw this.invalidToken((err as Error).message);
@@ -375,15 +395,6 @@ export class Gateway {
     }
     if (cnf.jkt !== caller.jkt) throw new Refusal("binding_mismatch", "token's cnf.jkt does not match the key that signed this request");
 
-    // SPEC §7 check order: this site's own revocation list, then the AS. The JWT has already been checked
-    // for signature, expiry and audience, so an inactive answer from introspection means revoked: that is
-    // agent_revoked in-band, the same reason every site gives for the same grant.
-    const revoked: Principal["revoked"] = this.revoked.has(grantId)
-      ? "here"
-      : !(await iss.introspect(token))
-        ? "at the authorization server"
-        : undefined;
-
     const details = ((claims.authorization_details as AgentPolicyDetails[] | undefined) ?? []).filter((d) => d.type === "agent-policy");
     // SPEC §10: honour `membership` only from `members.issuer`; ignore it from anyone else.
     const membership = iss.issuer === this.opts.policy.members.issuer ? (claims.membership as Membership | undefined) : undefined;
@@ -396,10 +407,18 @@ export class Gateway {
       limits: Object.assign({}, ...details.map((d) => d.limits ?? {})),
       events: Object.assign({}, ...details.map((d) => d.events ?? {})),
       membership: membership && this.opts.policy.members.tiers.includes(membership.tier) ? membership : undefined,
-      revoked,
     };
-    if (!revoked) this.opts.onGrant?.({ grantId, sub: p.sub, iss: p.iss, agent: caller.agent, jkt: caller.jkt, token, events: p.events });
     return p;
+  }
+
+  /**
+   * SPEC §7 check order: this site's own revocation list, then the AS. The JWT has already been checked for
+   * signature, expiry and audience, so an inactive answer from introspection means revoked: that is
+   * agent_revoked in-band, the same reason every site gives for the same grant.
+   */
+  private async checkRevoked(p: Principal, caller: Signed) {
+    p.revoked = this.revoked.has(p.grantId) ? "here" : !(await this.issuers.get(p.iss)!.introspect(p.token)) ? "at the authorization server" : undefined;
+    if (!p.revoked) this.opts.onGrant?.({ grantId: p.grantId, sub: p.sub, iss: p.iss, agent: caller.agent, jkt: caller.jkt, events: p.events });
   }
 
   private checkRate(caller: Caller) {
@@ -487,7 +506,7 @@ export class Gateway {
     return { rule: policy.methods[method], kind: "method", name: method };
   }
 
-  /** SPEC §4.2 step 4, §10: tier overrides can only relax `confirm` or raise `ceiling`. */
+  /** SPEC §4.2 step 6, §10: tier overrides can only relax `confirm` or raise `ceiling`. */
   private effective(rule: Rule, p: Principal): { confirm: Confirm; ceiling?: Limit; tier?: string } {
     let confirm: Confirm = rule.confirm ?? "none";
     let ceiling = rule.ceiling;
@@ -514,7 +533,7 @@ export class Gateway {
       p = undefined;
     }
 
-    // SPEC §4.2 steps 1-2.
+    // SPEC §4.2 steps 2-3 (step 1, rates, ran per HTTP request in `authenticate`).
     if (!p) {
       const why =
         rule.principal === "required"
@@ -530,14 +549,14 @@ export class Gateway {
       if (caller.offer || caller.accept) throw new Refusal("offer_invalid", "an offer can only be accepted with the person's token", { action: name });
       return;
     }
-    // SPEC §4.2 step 3, §10: member-only actions, before the token's action list.
+    // SPEC §4.2 step 4, §10: member-only actions, before the token's action list.
     if (rule.audience === "members" && !p.membership) {
       throw new Refusal("members_only", `${name} is for ${policy.members.program} members; sign in with ${policy.site.name} (${policy.members.issuer})`, {
         action: name,
         members: { issuer: policy.members.issuer, program: policy.members.program },
       });
     }
-    // SPEC §4.2 step 4: the token limits write and spend only. Reads follow the anonymous rule.
+    // SPEC §4.2 step 5: the token limits write and spend only. Reads follow the anonymous rule.
     if (rule.effect !== "read" && !p.actions.includes(name)) {
       throw new Refusal("action_not_allowed", `the person's token does not allow ${name}`, { action: name, allowed: p.actions });
     }
@@ -549,9 +568,9 @@ export class Gateway {
     const c = caller as Signed;
     const args = (params.arguments ?? {}) as Record<string, unknown>;
     const hash = argsHash(args);
-    const eff = this.effective(rule, p);
+    const eff = this.effective(rule, p); // SPEC §4.2 step 6: tier overrides decide `confirm` and the ceiling
 
-    // SPEC §4.2 step 5, §11.4: the offer, and how it was decided.
+    // SPEC §4.2 step 7, §11.4: the offer, and how it was decided.
     if (caller.accept !== undefined && !caller.offer) throw new Refusal("offer_invalid", "Agent-Policy-Accept needs an Agent-Policy-Offer", { action: name });
     const offer = caller.offer ? this.checkOffer(caller.offer, name, args, p) : undefined;
     const auto = offer && caller.accept !== undefined ? this.checkAutoAccept(offer, caller.accept, p) : undefined;
@@ -562,7 +581,7 @@ export class Gateway {
     // SPEC §5.3: the proof is checked before limits.
     const proofJti = needsConfirm && caller.proof ? await this.verifyProof(caller.proof, p.sub, c.jkt, name, hash, offer?.offer_id) : undefined;
 
-    // SPEC §4.1, §4.3 (step 7): the person's own limits, priced by the site or by the offer's binding price.
+    // SPEC §4.1, §4.3 (step 8): the person's own limits, priced by the site or by the offer's binding price.
     if (rule.require_person_limit && !p.limits[name]) {
       throw new Refusal("over_limit", `${policy.site.name} requires a personal limit for ${name} (require_person_limit), and the token gives none`, {
         action: name,
@@ -588,9 +607,10 @@ export class Gateway {
   // --- SPEC §11 offers --------------------------------------------------------------------------
 
   /** Make an offer for an event (SPEC §11.2). Bound to `sub`, `grant_id` and the exact arguments. */
-  createOffer(o: Omit<Offer, "offer_id" | "used" | "accepted" | "hold_until"> & { hold_until?: string }): Offer {
+  createOffer(o: Omit<Offer, "offer_id" | "used" | "accepted" | "hold_until" | "eventId" | "eventSummary"> & { hold_until?: string; eventId?: string; eventSummary?: string }): Offer {
     const hold = this.opts.policy.events[o.eventType]?.hold ?? "PT30M";
-    const offer: Offer = { hold_until: new Date(Date.now() + durationMs(hold)).toISOString(), ...o, offer_id: `of_${randomUUID().slice(0, 8)}`, used: false };
+    const offer_id = `of_${randomUUID().slice(0, 8)}`;
+    const offer: Offer = { hold_until: new Date(Date.now() + durationMs(hold)).toISOString(), eventId: offer_id, eventSummary: o.display.summary, ...o, offer_id, used: false };
     this.offers.set(offer.offer_id, offer);
     return offer;
   }
@@ -676,9 +696,44 @@ export class Gateway {
 
   // --- SPEC §5 confirmation -----------------------------------------------------------------------
 
-  private confirmKey = (p: Principal, jkt: string, action: string, hash: string, offer?: Offer) => `${p.sub} ${jkt} ${action} ${hash} ${offer?.offer_id ?? ""}`;
+  /** One open confirmation per (person, key, action, args); for offers, one per (person, key, event): every offer of the event is on its card. */
+  private confirmKey = (p: Principal, jkt: string, action: string, hash: string, offer?: Offer) =>
+    offer ? `${p.sub} ${jkt} event ${offer.eventId}` : `${p.sub} ${jkt} ${action} ${hash}`;
 
-  /** SPEC §5.3 when the call carries no proof. With an offer, this is how the offer is put to the person (§11.4). */
+  /**
+   * SPEC §11.4: the offers to put on one card: every open offer from the same event for this person and
+   * grant that the call would be allowed to run (each one's price checked against the limits now), with
+   * the offer the agent sent first.
+   */
+  private choicesFor(offer: Offer, c: Signed, p: Principal): Offer[] {
+    const now = Date.now();
+    const others = [...this.offers.values()].filter(
+      (o) => o !== offer && o.eventId === offer.eventId && o.sub === p.sub && o.grantId === p.grantId && !o.used && Date.parse(o.hold_until) > now && p.actions.includes(o.action),
+    );
+    const allowed = others.filter((o) => {
+      const rule = this.opts.policy.actions[o.action];
+      if (!rule) return false;
+      try {
+        const eff = this.effective(rule, p);
+        const price = this.price(o.action, rule, eff.ceiling, p, o.args, o);
+        if (price) this.checkLimits(c, p, o.action, eff.ceiling, price);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    return [offer, ...allowed].sort((a, b) => this.eventOrder(a) - this.eventOrder(b));
+  }
+
+  /** Offers keep the order the event listed them in. */
+  private eventOrder(o: Offer) {
+    return [...this.offers.keys()].indexOf(o.offer_id);
+  }
+
+  /**
+   * SPEC §5.3 when the call carries no proof. With an offer, this is how the event's offers are put to the
+   * person (§11.4): one card with every open offer as a choice; picking one is the approval.
+   */
   private async confirm(caller: Signed, p: Principal, action: string, args: Record<string, unknown>, price?: { amount: number; currency: string }, offer?: Offer) {
     const hash = argsHash(args);
     const reqKey = this.confirmKey(p, caller.jkt, action, hash, offer);
@@ -704,13 +759,26 @@ export class Gateway {
 
     const iss = this.issuers.get(p.iss)!;
     const text = this.opts.describe(action, args);
-    const display: DisplayCard = {
-      site: this.opts.policy.site.name,
-      action,
-      summary: offer ? offer.display.summary : text.summary,
-      ...(price ? { amount: price.amount, currency: price.currency } : {}), // always the site's own price (SPEC §5.1)
-      items: offer ? [...text.items, { label: "Offer", value: offer.offer_id }, { label: "Held until", value: offer.hold_until }] : text.items,
-    };
+    const offers = offer ? this.choicesFor(offer, caller, p) : [];
+    const choices: DisplayChoice[] = offers.map((o) => ({ offer_id: o.offer_id, action: o.action, summary: o.display.summary, ...o.price, hold_until: o.hold_until }));
+    // SPEC §5.1: a confirmation never outlives the hold of an offer on its card.
+    const holdUntil = offer ? Math.min(...offers.map((o) => Date.parse(o.hold_until))) : undefined;
+    const display: DisplayCard = offer
+      ? {
+          site: this.opts.policy.site.name,
+          action,
+          summary: offers.length === 1 ? offer.display.summary : `${offer.eventSummary}: choose one of ${offers.length}`,
+          ...(offers.length === 1 && price ? { amount: price.amount, currency: price.currency } : {}),
+          items: offers.length === 1 ? [...text.items, { label: "Offer", value: offer.offer_id }, { label: "Held until", value: offer.hold_until }] : [{ label: "Held until", value: new Date(holdUntil!).toISOString() }],
+          choices,
+        }
+      : {
+          site: this.opts.policy.site.name,
+          action,
+          summary: text.summary,
+          ...(price ? { amount: price.amount, currency: price.currency } : {}), // always the site's own price (SPEC §5.1)
+          items: text.items,
+        };
     const started = await iss.startConfirmation({
       client_id: this.opts.policy.site.origin,
       login_hint: p.sub,
@@ -726,15 +794,17 @@ export class Gateway {
       action,
       argsHash: hash,
       authReqId: started.authReqId,
-      // An offer's confirmation never outlives the offer's hold (README, v4 feedback).
-      expires: Math.min(Date.now() + CONFIRMATION_TTL_MS, Date.now() + started.expiresIn * 1000, offer ? Date.parse(offer.hold_until) : Infinity),
+      // SPEC §5.1: no later than the earliest hold_until of the offers on the card.
+      expires: Math.min(Date.now() + CONFIRMATION_TTL_MS, Date.now() + started.expiresIn * 1000, holdUntil ?? Infinity),
       status: "pending",
       display,
-      offerId: offer?.offer_id,
+      eventId: offer?.eventId,
+      choices: offer ? offers.map((o) => o.offer_id) : undefined,
+      holdUntil,
     };
     this.confirmations.set(c.id, c);
     this.openConfirmation.set(reqKey, c.id);
-    throw new Refusal("needs_confirmation", `${display.summary}${price ? ` for ${price.amount} ${price.currency}` : ""} needs the person to approve`, {
+    throw new Refusal("needs_confirmation", `${display.summary}${display.amount !== undefined ? ` for ${display.amount} ${display.currency}` : ""} needs the person to ${offers.length > 1 ? "choose" : "approve"}`, {
       action,
       ...(offer ? { offer_id: offer.offer_id } : {}),
       confirmation: this.publicConfirmation(c),
@@ -757,7 +827,19 @@ export class Gateway {
       c.status = "expired";
       return;
     }
-    c.status = await this.issuers.get(c.iss)!.confirmationStatus(c.authReqId);
+    const answer = await this.issuers.get(c.iss)!.confirmationStatus(c.authReqId);
+    c.status = answer.status;
+    if (c.status === "approved" && c.choices) {
+      // SPEC §11.4: the person's pick on the card is the approval; the proof is bound to that offer and its args.
+      const chosen = answer.choice ? this.offers.get(answer.choice) : c.choices.length === 1 ? this.offers.get(c.choices[0]) : undefined;
+      if (!chosen || !c.choices.includes(chosen.offer_id) || chosen.used) {
+        c.status = "denied";
+        return;
+      }
+      c.offerId = chosen.offer_id;
+      c.action = chosen.action;
+      c.argsHash = argsHash(chosen.args);
+    }
     if (c.status === "approved") c.proof = await this.mintProof(c);
   }
 
@@ -767,16 +849,19 @@ export class Gateway {
     if (c) c.expires = Date.now() - 1;
   }
 
-  /** SPEC §5.4: a JWS bound to sub, cnf.jkt, the action and the hash of the exact arguments. */
+  /**
+   * SPEC §5.4: a JWS bound to sub, cnf.jkt, the action, the hash of the exact arguments and, for an offer,
+   * `offer_id`. `exp` is at most 5 minutes, and never after the hold of the offer it approves.
+   */
   private mintProof(c: Confirmation) {
-    // `offer_id` is the demo's addition: §5.4 has no claim tying a proof to the offer it approved.
+    const exp = Math.floor(Math.min(Date.now() + PROOF_TTL_S * 1000, c.offerId ? Date.parse(this.offers.get(c.offerId)!.hold_until) : Infinity) / 1000);
     return new SignJWT({ cnf: { jkt: c.jkt }, action: c.action, args_sha256: c.argsHash, confirmation_id: c.id, ...(c.offerId ? { offer_id: c.offerId } : {}) })
       .setProtectedHeader({ alg: "EdDSA", typ: PROOF_TYP })
       .setIssuer(this.opts.policy.site.origin)
       .setAudience(this.opts.policy.connect.mcp)
       .setSubject(c.sub)
       .setIssuedAt()
-      .setExpirationTime(`${PROOF_TTL_S}s`)
+      .setExpirationTime(exp)
       .setJti(randomUUID())
       .sign(this.proofKey.privateKey);
   }
@@ -820,7 +905,8 @@ export class Gateway {
           return;
         }
         await this.refresh(c);
-        res.json({ id: c.id, status: c.status, expires: new Date(c.expires).toISOString(), ...(c.proof ? { proof: c.proof } : {}) });
+        // SPEC §5.2: for a card with choices, `offer_id` says which offer the person picked.
+        res.json({ id: c.id, status: c.status, expires: new Date(c.expires).toISOString(), ...(c.proof ? { proof: c.proof } : {}), ...(c.proof && c.offerId ? { offer_id: c.offerId } : {}) });
       } catch (err) {
         if (err instanceof Refusal) err.send(res);
         else res.status(500).json({ error: String(err) });
@@ -830,11 +916,17 @@ export class Gateway {
 
   // --- SPEC §11.1 is this grant still active? (before each event delivery) -------------------------------
 
-  /** This site's revocation list first, then introspection of the latest token seen for the grant. */
+  /**
+   * SPEC §7, §11.1: this site's revocation list first, then the AS's grant status, asked by grant_id (not
+   * by token, so the answer does not depend on whether the grant's last access token has expired). The
+   * answer must name the same person, agent and key the site learned the grant with.
+   */
   async grantActive(g: GrantSeen): Promise<{ active: boolean; why?: string }> {
     if (this.revoked.has(g.grantId)) return { active: false, why: "grant revoked here" };
     const iss = this.issuers.get(g.iss);
-    if (!iss || !(await iss.introspect(g.token))) return { active: false, why: "the authorization server says the grant is not active" };
+    const st = iss ? await iss.grantStatus(g.grantId, this.opts.policy.connect.mcp) : { active: false };
+    if (!st.active) return { active: false, why: "the authorization server says the grant is not active" };
+    if (st.sub !== g.sub || st.act?.sub !== g.agent || st.cnf?.jkt !== g.jkt) return { active: false, why: "the grant status names a different person, agent or key" };
     return { active: true };
   }
 

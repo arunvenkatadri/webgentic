@@ -2,15 +2,15 @@
 
 ## Status: draft, not for production
 
-This repository is a **reference demo for a draft proposal** ([SPEC.md](SPEC.md), `agent-policy/0.5`).
+This repository is a **reference demo for a draft proposal** ([SPEC.md](SPEC.md), `agent-policy/0.6`).
 It exists so that people can read, run and criticise the design. Do not deploy it or copy it into a
 production system:
 
 - Everything runs on localhost and is held in memory. Keys are generated fresh on every run and thrown away.
   No keys, tokens or secrets are stored in the repository.
 - Both authorization servers (the person's own "Acme ID" and Example Air's loyalty sign-in) are **fakes**:
-  no login, no client authentication, and no real consent screen. Their CIBA back channel and introspection
-  endpoints are not authenticated, and the loyalty member list is hard-coded.
+  no login, no client authentication, and no real consent screen. Their CIBA back channel, introspection and
+  grant status endpoints are not authenticated, and the loyalty member list is hard-coded.
 - The agent's event inbox and the site's event outbox are in-memory demos: no persistence, no queue, and
   the agent's offer handling is scripted code, not a language model. The prompt-injection examples show
   where the text arrives, not that a model would resist it.

@@ -1,10 +1,21 @@
-# Agent Policy — draft v4 (2026-12-23)
+# Agent Policy — draft v5 (2026-12-23)
 
-`"spec": "agent-policy/0.5"`. This version fixes the 12 problems found building the v3 reference demo, and applies two decisions on events: **every offer asks the person by default** (auto-accept is an opt-in with conditions the person sets, never for paid offers), and **each person gets a private inbox per site** (§11).
+`"spec": "agent-policy/0.6"`. This version fixes the seven problems found building the v4 reference demo: events now outlive the access token (a **grant status** check, §7), offers carry the values they replace, a proof names the offer it approves, **picking among offers takes one touch** on the site's card, confirmations never outlive an offer's hold, and rate limits come first in the check order.
 
 A site states, in one file, what it can do, how agents prove who they are and who they work for, and what they may do. It reuses MCP, Web Bot Auth (RFC 9421), OAuth (RFC 8707, 7591, 7009, 7662, 9396, 9728, CIBA) and AP2. It adds: a **policy vocabulary**, **binding the person's token to the agent's key**, a **confirmation flow**, **member tiers**, **events and offers**, and a **media index**.
 
 Key words MUST, SHOULD and MAY are as in RFC 2119.
+
+## What changed from v4
+| # | v4 problem | v5 fix |
+|---|---|---|
+| 1 | Events stopped when the 15-minute access token expired: introspection answers per token, so an expired token looked like a revoked grant | §7: a **grant status** endpoint at the AS, asked by `grant_id`; §11.1: the site runs it before each event delivery. Introspection stays per token, for calls |
+| 2 | `same_day` and `same_destination` had nothing to compare with | §11.2: `facts` carry the values the offer replaces (`original_departs`, `original_destination`); §11.4: each condition is defined against them, and "day" is the local date at the departure airport |
+| 3 | The confirmation proof didn't say which offer it approved | §5.4: `offer_id` claim, required for offers and checked both ways |
+| 4 | Picking among several offers took two touches (pick in the agent's chat, then approve on the site's card) | §5.1, §11.4: one card lists the event's offers as `choices`; the person's pick on it is the approval, and §5.2 status returns the chosen `offer_id` |
+| 5 | A confirmation could outlive the offer's hold | §5.1, §5.4: confirmation `expires` and proof `exp` are no later than the `hold_until` of the offers they cover |
+| 6 | Rate limits were last in the §4.2 check order, though they are an HTTP 429 counted per request | §4.2: rate limits are step 1, before introspection and every other check, and the reason is given; tier overrides now come before the confirmation check, since they decide whether one is needed |
+| 7 | §10 pointed at "§4.2 step 5" for the person's limits; the v4 table cited a rate grammar §1 didn't have | §10 points at §4.2 step 8; §1 gives the rate grammar; §6 and §7 no longer say a revoked token is `invalid_token` (§7's check order makes it `agent_revoked`); other cross-references checked |
 
 ## What changed from v3
 | # | v3 problem or decision | v4 fix |
@@ -48,7 +59,7 @@ Key words MUST, SHOULD and MAY are as in RFC 2119.
 
 ```json
 {
-  "spec": "agent-policy/0.5",
+  "spec": "agent-policy/0.6",
   "site": { "name": "Example Air", "origin": "https://example-air.com" },
 
   "connect": {
@@ -115,6 +126,7 @@ Key words MUST, SHOULD and MAY are as in RFC 2119.
   "terms":  "https://example-air.com/agent-terms"
 }
 ```
+Rates are written `<count>/<unit>`, where the unit is `sec`, `min`, `hour` or `day` (for example `120/min`). §4.2 step 1 says what each one is counted per.
 
 ## 2. Discover
 The agent fetches the file. Action names match the MCP server's `tools/list`, and resource patterns match `resources/templates/list`. Calling details live in MCP; this file holds only the rules. The authorization server is found through Protected Resource Metadata (RFC 9728), as in MCP authorization.
@@ -141,7 +153,7 @@ A verifier that only checks plain Web Bot Auth will still accept these requests.
 - **OAuth bound token** (JWT, or opaque plus introspection) containing:
   - `aud` = the MCP resource URI (RFC 8707)
   - `sub` = the person; `act.sub` = the agent (§3.1); `cnf.jkt` = the agent key's thumbprint
-  - `grant_id` = the person's grant to this agent (used for revocation, §7)
+  - `grant_id` = the person's grant to this agent (the unit of revocation and of grant status, §7)
   - `authorization_details` (RFC 9396), `type: "agent-policy"`:
     ```json
     [{ "type": "agent-policy",
@@ -172,14 +184,16 @@ A verifier that only checks plain Web Bot Auth will still accept these requests.
 | `require_person_limit` | `true`: the token must give a personal limit for this action |
 
 ### 4.2 Precedence
-1. **No signature**: `defaults.unsigned` (`deny` or `read-only`), rate-limited per IP address.
-2. **Signed, no person**: `defaults.anonymous_agents`. With `read-only`, any `write` or `spend` needs a person.
-3. **Members only**: an `audience: members` action without a valid membership is refused with `members_only`, before the token's action list is checked.
-4. **With a person**: write and spend actions MUST be listed in `authorization_details.actions`. Reads that an anonymous agent could make are allowed with or without the token, so agents have no reason to drop it.
-5. **Offer or confirmation**: an offer acceptance (§11.4) or a confirmation proof (§5) is checked next, before limits.
-6. **Tier overrides** (§10) apply; they can only relax `confirm` or raise `ceiling` for that action.
-7. **The person's own limits** (§4.3) always apply, whatever the tier.
-8. **Rate limits** apply per agent key, and with a person per (person, key).
+1. **Rate limits**, first: `defaults.rate.unsigned` per IP address, before anything else; `anonymous` per agent key, as soon as the signature checks out; `with_principal` per (person, agent key), as soon as the token's signature, expiry, audience and binding check out, and before introspection (§7). Every request counts, including ones refused by a later step.
+2. **No signature**: `defaults.unsigned` (`deny` or `read-only`).
+3. **Signed, no person**: `defaults.anonymous_agents`. With `read-only`, any `write` or `spend` needs a person.
+4. **Members only**: an `audience: members` action without a valid membership is refused with `members_only`, before the token's action list is checked.
+5. **With a person**: write and spend actions MUST be listed in `authorization_details.actions`. Reads that an anonymous agent could make are allowed with or without the token, so agents have no reason to drop it.
+6. **Tier overrides** (§10) apply; they can only relax `confirm` or raise `ceiling` for that action. They come before step 7 because they decide whether a confirmation is needed at all.
+7. **Offer or confirmation**: an offer acceptance (§11.4) or a confirmation proof (§5) is checked next, before limits.
+8. **The person's own limits** (§4.3) always apply, whatever the tier.
+
+Why rate limits come first: `rate_limited` is an HTTP 429 for the whole request, so it cannot wait for the in-band checks on each message. Counting refused calls stops an agent from probing limits and actions for free. And checking before introspection, grant status or a new confirmation means a flood of calls costs the person's authorization server nothing and never reaches the person's phone. Each rate is checked as soon as the identity it is counted by is verified: the per-key rate cannot come before the signature is checked, or anyone could use up another agent's rate by naming its key.
 
 ### 4.3 Spending limits
 - Every applicable limit is checked **in its own period**: the site's ceiling (or tier ceiling) and the person's limit from the token or mandate. The call is refused (`over_limit`) if any of them would be exceeded.
@@ -211,25 +225,32 @@ When an action needs the person's approval, the gateway refuses with `needs_conf
 ```
 `display.amount` is always the site's own server-side price.
 
+For an event's offers (§11.4), the card also has `display.choices`, one entry per offer: `{ offer_id, action, summary, amount, currency, hold_until }`, where `amount` is the offer's binding price. The person picks one on the card, and that pick is the approval.
+
+`expires` is set by the site, and for a confirmation about offers it MUST be no later than the earliest `hold_until` among them (§11.2): the person is never asked to approve terms the site no longer holds.
+
 ### 5.2 Status
-The agent polls `status_url` with signed GET requests and gets `pending`, `approved` (with a `proof`), `denied` or `expired`. Only the key that asked may read it: other keys get 404, and unsigned requests get 401.
+The agent polls `status_url` with signed GET requests and gets `pending`, `approved` (with a `proof` and, for a card with choices, the chosen `offer_id`), `denied` or `expired`. Only the key that asked may read it: other keys get 404, and unsigned requests get 401.
 
 ### 5.3 Outcomes on the next call
 The gateway checks the confirmation proof **before** limits.
 | situation | result |
 |---|---|
 | valid proof, exact arguments | runs (limits still checked) |
-| person denied, next matching call | `confirmation_denied`, once; the call after that starts a new confirmation |
-| proof expired, already used, wrong key, or arguments changed | `confirmation_mismatch`; no new prompt to the person, and the proof is not used up |
+| person denied, next matching call | `confirmation_denied`, once; the call after that starts a new confirmation. For a card with choices, every offer on it counts as matching |
+| proof expired, already used, wrong key, arguments changed, or for another offer (or none) | `confirmation_mismatch`; no new prompt to the person, and the proof is not used up |
 | no proof, confirmation still pending | `needs_confirmation` with the same `id` |
 | confirmation expired unanswered | the next call starts a new confirmation (the person never said no) |
 
 ### 5.4 Proof
 A JWS from the site, `typ: agent-policy-confirmation+jwt`, with claims `sub`, `cnf.jkt`, `action`, `args_sha256` (SHA-256 of the JCS-canonicalised arguments), `jti`, `aud` (the MCP URI) and `exp` (at most 5 minutes). It is single-use. The agent sends it in the `Agent-Policy-Confirmation` header, signed as in §3.2.
 
+- `offer_id`: present exactly when the person approved an offer (§11.4), and then it is that offer, the one they picked; `action` and `args_sha256` are that offer's. A proof with `offer_id` is valid only with the same `Agent-Policy-Offer`, and a proof without one never accepts an offer.
+- For an offer, `exp` is also no later than the offer's `hold_until`.
+
 ### 5.5 How the person is asked
 The agent never drives a browser to get an approval.
-- **Push (primary).** The site sends a CIBA request to the person's authorization server. It needs a client registration there, through dynamic client registration (RFC 7591) or the AS's support for Client ID Metadata Documents. `binding_message` holds `display.summary` only; the full `display` card travels in the CIBA request's `authorization_details` with `type: "agent-policy-confirmation"`, which the AS lists in `authorization_details_types_supported`. The person's app draws a standard card, and the person approves with a passkey or biometric. The AS reports the approval, and the **site** then issues the proof in §5.4.
+- **Push (primary).** The site sends a CIBA request to the person's authorization server. It needs a client registration there, through dynamic client registration (RFC 7591) or the AS's support for Client ID Metadata Documents. `binding_message` holds `display.summary` only; the full `display` card travels in the CIBA request's `authorization_details` with `type: "agent-policy-confirmation"`, which the AS lists in `authorization_details_types_supported`. The person's app draws a standard card (with `choices`, a list to pick from), and the person approves, or picks, with a passkey or biometric. The AS reports the approval, with the chosen `offer_id` for a card with choices, and the **site** then issues the proof in §5.4.
 - **When the site is the person's AS** (the member case in §10), no cross-registration is needed: the site pushes to its own app.
 - **Link (fallback).** `confirmation.url` is a short-lived page the agent passes to the person in its chat or as a QR code. The person signs in on that page (at the site, or at their AS) and approves. The agent forwards the link and never opens it.
 
@@ -237,7 +258,7 @@ The agent never drives a browser to get an approval.
 | reason | when | delivery |
 |---|---|---|
 | `invalid_signature` | unsigned when signing is required, unknown key, expired, nonce replayed, required component missing | HTTP 401 |
-| `invalid_token` | expired, wrong `aud`, bad signature, revoked at the AS | HTTP 401 + `WWW-Authenticate` |
+| `invalid_token` | expired, malformed, wrong `aud` or bad signature (a revoked grant is `agent_revoked`, §7) | HTTP 401 + `WWW-Authenticate` |
 | `binding_mismatch` | token `cnf.jkt` ≠ signing key | HTTP 401 |
 | `rate_limited` | over the rate | HTTP 429 + `Retry-After` |
 | `missing_principal` | needs a person, none given | in-band |
@@ -247,7 +268,7 @@ The agent never drives a browser to get an approval.
 | `over_limit` | above a limit (§4.3) | in-band |
 | `needs_confirmation` | confirmation required or still pending | in-band |
 | `confirmation_denied` | the person said no | in-band |
-| `confirmation_mismatch` | proof expired, used, wrong key or wrong arguments | in-band |
+| `confirmation_mismatch` | proof expired, used, wrong key, wrong arguments or wrong offer | in-band |
 | `offer_invalid` | offer expired, used, not for this person and key, or arguments changed (§11) | in-band |
 | `auto_accept_not_allowed` | accepted automatically but outside the token's `auto_accept` conditions, or the offer costs money (§11.4) | in-band |
 | `agent_revoked` | this grant was revoked at this site | in-band |
@@ -263,9 +284,10 @@ Optional fields depend on the reason: `confirmation`, `authorization` (the RFC 9
 
 ## 7. Revocation
 - **Unit: the grant.** Every token carries `grant_id`. Revocation applies to a grant, so new tokens from the same grant are refused too. A new consent creates a new `grant_id`; that is how a person "rebinds".
-- **At the person's AS (primary):** RFC 7009. Sites MUST support token introspection (RFC 7662) for tokens they did not issue, and MAY also use token status lists. A revoked token surfaces as `invalid_token`.
+- **At the person's AS (primary):** RFC 7009. Sites MUST support token introspection (RFC 7662) for tokens they did not issue, and MAY also use token status lists. A token whose grant was revoked is refused with `agent_revoked` (see the check order below).
 - **At the site (convenience):** `POST revoke.endpoint` with the bound token in `Authorization`, signed as in §3.2. The site revokes the grant locally (later calls get `agent_revoked`) and SHOULD forward the revocation to the AS (RFC 7009) so other sites see it.
-- **Check order:** a site checks its own revocation list first, then the AS (introspection or status list). A grant revoked at this site or at the AS is refused in-band with `agent_revoked`; `invalid_token` is kept for tokens that are expired, malformed or for another audience.
+- **Grant status:** introspection answers about one token, and access tokens are short-lived, so it cannot say whether a grant is still active after its last token has expired. An AS that issues tokens with `events` (§11.1) MUST offer a grant status endpoint, listed in its RFC 8414 metadata as `agent_policy_grant_status_endpoint`. The site POSTs `grant_id` and `resource` (its MCP URI), authenticated as it would be for introspection. The AS answers `{ "active": true, "grant_id": "…", "sub": "…", "act": { "sub": "…" }, "cnf": { "jkt": "…" }, "resource": "…" }`, or just `{ "active": false }` for a grant that is revoked, unknown or for another resource. A token status list with one entry per grant MAY be used instead. Calls still use introspection, per token.
+- **Check order:** a site checks its own revocation list first, then the AS (introspection or status list for a call, grant status for an event delivery). A grant revoked at this site or at the AS is refused in-band with `agent_revoked`; `invalid_token` is kept for tokens that are expired, malformed or for another audience.
 - `agent_revoked` covers write and spend actions and member-only reads. Reads an anonymous agent could make still work, so agents have no reason to drop the token.
 - Revoking a grant also closes its event inboxes (§11.1).
 - **Key compromise:** the operator removes the key from its Web Bot Auth directory or CIMD `jwks`; every site then refuses it with `invalid_signature`.
@@ -304,7 +326,7 @@ For sites whose business is loyal customers: airlines, hotels, banks, retailers.
   ```
   A gateway MUST ignore `membership` from any other issuer. `id_hash` is the base64url SHA-256 of `issuer` + `"|"` + `sub`, so it is stable for the site and meaningless elsewhere.
 - **Choosing where to sign in.** When the site's Protected Resource Metadata lists several authorization servers, it SHOULD list `members.issuer` first, and an agent whose person is a member SHOULD use it.
-- **Tier overrides.** An action's `tiers` can relax `confirm` (for example, gold members change seats with no prompt) or raise `ceiling`. A tier ceiling MUST use the same `per` and currency as the action's ceiling; otherwise it is ignored. Overrides never loosen the person's own limits in the token (§4.2 step 5).
+- **Tier overrides.** An action's `tiers` can relax `confirm` (for example, gold members change seats with no prompt) or raise `ceiling`. A tier ceiling MUST use the same `per` and currency as the action's ceiling; otherwise it is ignored. Overrides never loosen the person's own limits in the token (§4.2 step 8).
 - **Member-only actions.** `audience: "members"` actions (upgrades, using miles, same-day changes) need a valid membership; otherwise the refusal is `members_only`.
 - **Perks as data.** Responses MAY include a `perks` array (for example `{ "type": "upgrade_eligible", "detail": "…" }`), so an agent can tell its person what booking direct gets them.
 
@@ -316,7 +338,7 @@ For delays, gate changes and upgrades, the site needs to reach the person's agen
 - When the person grants a token, the agent creates a **private inbox URL for that grant** and sends it in the consent request. The AS puts it in `authorization_details.events[type].inbox`.
 - An inbox URL is unguessable, works only for that grant, and is closed by the agent when the person disconnects or the grant is revoked. Messages to a closed inbox get `410 Gone`, and the site MUST then stop sending to it.
 - The person chooses which event types to receive. A site MUST NOT send other types.
-- Before each delivery, the site MUST check the grant is still active (its own revocation list, then introspection or a status list). A grant learned from a token stays usable for events only while that check passes.
+- Before each delivery, the site MUST check the grant is still active: its own revocation list, then the AS's grant status (§7), asked by `grant_id`, not with a token. The answer MUST name the same `sub`, `act.sub` and `cnf.jkt` the site learned the grant with. So events keep flowing after the grant's access tokens have expired, and stop when the grant is revoked. Token introspection is not a substitute: an expired token is inactive though its grant is not.
 - Per-grant inboxes mean the operator never routes on unverified fields: the URL itself says which grant a message is for.
 
 ### 11.2 The event
@@ -328,16 +350,18 @@ For delays, gate changes and upgrades, the site needs to reach the person's agen
     { "offer_id": "of_1", "action": "rebook", "args": { "booking": "BK0001", "flight": "EA104" },
       "price": { "amount": 0, "currency": "USD" }, "hold_until": "…",
       "facts": { "departs": "2027-01-15T14:10-08:00", "arrives": "2027-01-15T22:40-05:00",
-                 "destination": "JFK", "later_by": "PT5H40M" },
+                 "destination": "JFK", "later_by": "PT5H40M",
+                 "original_departs": "2027-01-15T08:30-08:00", "original_destination": "JFK" },
       "display": { "summary": "Rebook on EA104, departs 14:10, arrives 5h40m later" } },
     { "offer_id": "of_2", "action": "rebook", "args": { "booking": "BK0001", "flight": "EA210" },
       "price": { "amount": 0, "currency": "USD" }, "hold_until": "…",
-      "facts": { "departs": "2027-01-16T07:00-08:00", "destination": "JFK", "later_by": "P1DT0H" },
+      "facts": { "departs": "2027-01-16T07:00-08:00", "destination": "JFK", "later_by": "PT22H30M",
+                 "original_departs": "2027-01-15T08:30-08:00", "original_destination": "JFK" },
       "display": { "summary": "Rebook on EA210 tomorrow 07:00, hotel voucher included" } } ] }
 ```
 - `price` is binding: it replaces the action's `server-quote` for that offer, and limits are checked against it.
 - `hold_until`: the site keeps the offer's terms (the seat, the price) available until then, so asking the person doesn't lose it. Default length is the event type's `hold` in the policy file.
-- `facts` are structured and machine-checkable; `auto_accept` conditions are tested against them. `display` is text for the person.
+- `facts` are structured and machine-checkable; `auto_accept` conditions are tested against them. They include the values the offer replaces (`original_departs`, `original_destination`), so every condition can be checked from the offer alone. `display` is text for the person.
 - `expires`: the site stops retrying after this.
 - An event type's `offers` list in the policy file is the only place that says which actions an offer can lead to.
 
@@ -351,11 +375,16 @@ The agent accepts by making the normal signed MCP call for the offer's `action` 
 
 | how decided | what the agent sends | what the gateway checks |
 |---|---|---|
-| **The person said yes** (the default) | the offer id and a confirmation proof (§5), obtained by putting the offer to the person through the site's confirmation flow | the proof matches the offer's action and args |
+| **The person said yes** (the default) | the offer id and a confirmation proof (§5), obtained by putting the event's offers to the person through the site's confirmation flow | the proof's `offer_id`, action and args match this offer |
 | **Automatically** (opt-in) | the offer id and `Agent-Policy-Accept: auto` | the token's `auto_accept` for this event type names this action, every condition holds against the offer's `facts`, and `price.amount` is 0 |
 
+- **One touch for several offers.** The agent calls with any one open offer from the event and its exact args. The site answers `needs_confirmation` with one confirmation whose `display.choices` lists every open offer from that event that the call would be allowed to run (each priced, and checked against limits, as in §4.3). While it is pending, a call with any offer from the event gets the same confirmation. The person picks one on the card; that pick is the approval. The status (§5.2) names the chosen `offer_id`, the proof is for that offer (§5.4), and the agent then calls with that offer's args. Declining the card declines every offer on it. The agent does not ask in its own chat first; it MAY tell the person the card is waiting.
 - **Paid offers always go to the person.** An automatic acceptance of an offer with a non-zero price is refused (`auto_accept_not_allowed`).
-- **Conditions are required.** An `auto_accept` entry with no conditions is invalid. Defined conditions: `same_day`, `same_destination`, `max_later` (ISO 8601 duration), `max_price` (must be 0 in this version). Sites MAY define more in their policy file.
+- **Conditions are required.** An `auto_accept` entry with no conditions is invalid. Defined conditions, each checked against the offer's `facts` (a fact it needs that is missing makes it fail); sites MAY define more in their policy file:
+  - `same_day`: the local date of `departs` is the local date of `original_departs`, each read in its own UTC offset (the departure airport's).
+  - `same_destination`: `destination` equals `original_destination`.
+  - `max_later` (ISO 8601 duration): `later_by` is no more than this.
+  - `max_price`: must be 0 in this version; the offer's `price.amount` is 0.
 - Because the gateway checks the conditions itself, the site can tell, and prove later, whether the person approved or their standing rule did.
 - Offers are single-use and bound to `sub`, `grant_id` and the exact `args`; anything else is `offer_invalid`.
 

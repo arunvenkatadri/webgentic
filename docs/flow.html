@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agent Policy v4: the flow</title>
+<title>Agent Policy v5: the flow</title>
 <style>
   body{margin:0 auto;max-width:960px;padding:16px;background:var(--background,#fff);color:var(--foreground,#171717);font-family:var(--font-sans,system-ui,sans-serif)}
   svg{width:100%;height:auto;display:block}
@@ -25,9 +25,9 @@
   .legend span{display:inline-flex;align-items:center;gap:8px}
   .sw{width:22px;height:12px;border-radius:3px;background:var(--card,#fafafa);display:inline-block}
 </style></head><body>
-<h1 style="font-size:20px;margin:4px 0">Agent Policy (agent-policy/0.5): one booking, one cancellation</h1>
+<h1 style="font-size:20px;margin:4px 0">Agent Policy (agent-policy/0.6): one booking, one cancellation</h1>
 <p style="font-size:13px;color:var(--muted-foreground,#666);margin:0 0 12px">Steps 1–10: a gold member's agent books with the person's approval.
-Steps 11–17: the site sends a cancellation to the private inbox for this grant; the offers go to the person, who picks one and approves it.
+Steps 11–16: the site sends a cancellation to the private inbox for this grant; the offers go to the person on one card, and picking one is the approval.
 See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README.md">README.md</a>.</p>
 <svg viewBox="0 0 900 1210" xmlns="http://www.w3.org/2000/svg">
   <defs>
@@ -53,11 +53,11 @@ See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README
   <text class="hs" x="625" y="84">🌐 Example Air website</text>
 
   <!-- lifelines -->
-  <line class="life" x1="80"  y1="62" x2="80"  y2="1085"/>
-  <line class="life" x1="255" y1="62" x2="255" y2="1085"/>
-  <line class="life" x1="450" y1="92" x2="450" y2="1085"/>
-  <line class="life" x1="640" y1="92" x2="640" y2="1085"/>
-  <line class="life" x1="818" y1="92" x2="818" y2="1085"/>
+  <line class="life" x1="80"  y1="62" x2="80"  y2="1070"/>
+  <line class="life" x1="255" y1="62" x2="255" y2="1070"/>
+  <line class="life" x1="450" y1="92" x2="450" y2="1070"/>
+  <line class="life" x1="640" y1="92" x2="640" y2="1070"/>
+  <line class="life" x1="818" y1="92" x2="818" y2="1070"/>
 
   <!-- 1 grant token -->
   <circle class="n" cx="22" cy="112" r="10"/><text class="nt" x="22" y="116">1</text>
@@ -127,7 +127,7 @@ See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README
   <circle class="n" cx="22" cy="676" r="10"/><text class="nt" x="22" y="680">11</text>
   <line class="mb" x1="638" y1="680" x2="257" y2="680"/>
   <text class="lb" x="447" y="672">event: EA100 cancelled + 2 offers (price, hold, facts)</text>
-  <text class="hs" x="447" y="696">grant checked first · signed by the site · to this grant's private inbox · retried until acked</text>
+  <text class="hs" x="447" y="696">grant status checked first (by grant id) · signed by the site · to this grant's private inbox · retried until acked</text>
 
   <!-- 12 agent checks -->
   <circle class="n" cx="22" cy="740" r="10"/><text class="nt" x="22" y="744">12</text>
@@ -138,41 +138,32 @@ See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README
   <text class="ct" x="152" y="780">→ put the offers to her (the default)</text>
   <text class="hs" x="560" y="752">the summary text is only shown, never obeyed</text>
 
-  <!-- 13 person picks -->
-  <circle class="n" cx="22" cy="824" r="10"/><text class="nt" x="22" y="828">13</text>
-  <line class="m" x1="255" y1="822" x2="82" y2="822"/>
-  <text class="l" x="167" y="814">"EA104 or EA210?"</text>
-  <line class="m" x1="80" y1="846" x2="253" y2="846"/>
-  <text class="l" x="167" y="862">"EA104"</text>
-
-  <!-- 14 offer call -->
-  <circle class="n" cx="22" cy="890" r="10"/><text class="nt" x="22" y="894">14</text>
-  <line class="mb" x1="255" y1="894" x2="638" y2="894"/>
-  <text class="lb" x="447" y="886">rebook EA104 + Agent-Policy-Offer (signed)</text>
-  <text class="lr" x="730" y="912">✕ reused or changed → offer_invalid</text>
-
-  <!-- 15 card -->
-  <circle class="n" cx="22" cy="940" r="10"/><text class="nt" x="22" y="944">15</text>
-  <line class="mb" x1="638" y1="944" x2="82" y2="944"/>
-  <text class="lb" x="360" y="936">card: "Rebook on EA104, 14:10, free?" (push)</text>
-  <line class="m" x1="80" y1="968" x2="638" y2="968"/>
-  <text class="l" x="360" y="984">approves with a passkey</text>
-
-  <!-- 16 proof + retry -->
-  <circle class="n" cx="22" cy="1010" r="10"/><text class="nt" x="22" y="1014">16</text>
-  <line class="mb" x1="638" y1="1006" x2="257" y2="1006"/>
-  <text class="lb" x="447" y="1000">proof (this offer, these args)</text>
-  <line class="m" x1="255" y1="1030" x2="638" y2="1030"/>
-  <text class="l" x="447" y="1046">retries with the offer + the proof</text>
-
-  <!-- 17 run -->
-  <circle class="n" cx="22" cy="1070" r="10"/><text class="nt" x="22" y="1074">17</text>
-  <line class="m" x1="640" y1="1068" x2="816" y2="1068"/>
-  <text class="l" x="728" y="1060">run rebook</text>
-  <text class="hs" x="728" y="1084">site records: the person decided</text>
-
+  <!-- 13 offer call -->
+  <circle class="n" cx="22" cy="830" r="10"/><text class="nt" x="22" y="834">13</text>
+  <line class="mb" x1="255" y1="834" x2="638" y2="834"/>
+  <text class="lb" x="447" y="826">rebook EA104 + Agent-Policy-Offer (signed)</text>
+  <text class="hs" x="447" y="850">any one offer of the event starts the card</text>
+  <text class="lr" x="760" y="852">✕ reused or changed → offer_invalid</text>
+  <!-- 14 one card with choices -->
+  <circle class="n" cx="22" cy="884" r="10"/><text class="nt" x="22" y="888">14</text>
+  <line class="mb" x1="638" y1="888" x2="82" y2="888"/>
+  <text class="lb" x="360" y="880">one card: "EA100 cancelled: EA104 or EA210?" (push)</text>
+  <line class="m" x1="80" y1="912" x2="638" y2="912"/>
+  <text class="l" x="360" y="928">picks EA104 with a passkey: the pick is the approval (one touch)</text>
+  <!-- 15 proof + retry -->
+  <circle class="n" cx="22" cy="960" r="10"/><text class="nt" x="22" y="964">15</text>
+  <line class="mb" x1="638" y1="958" x2="257" y2="958"/>
+  <text class="lb" x="447" y="952">approved: picked EA104 + proof bound to that offer</text>
+  <line class="m" x1="255" y1="984" x2="638" y2="984"/>
+  <text class="l" x="447" y="1000">calls with the picked offer + the proof</text>
+  <!-- 16 run -->
+  <circle class="n" cx="22" cy="1036" r="10"/><text class="nt" x="22" y="1040">16</text>
+  <line class="m" x1="640" y1="1034" x2="816" y2="1034"/>
+  <text class="l" x="728" y="1026">run rebook</text>
+  <text class="hs" x="728" y="1050">site records: the person decided</text>
   <!-- other paths -->
-  <rect class="chk" x="40" y="1104" width="850" height="96" rx="8"/>
+  <rect class="chk" x="40" y="1084" width="850" height="116" rx="8"/>
+  <text class="ct" x="54" y="1104">Days later, after her 15-minute token has expired: the site checks the grant by grant id (grant status), not the token, so events still arrive.</text>
   <text class="ct" x="54" y="1124">Next time, inside her rule (same day, same airport, ≤ 2 h later, free): the agent sends Agent-Policy-Accept: auto, no card;</text>
   <text class="ct" x="54" y="1142">the gateway checks the rule in her token against the offer's facts itself, and records that her rule decided.</text>
   <text class="ct" x="54" y="1162">A paid offer (an upgrade for $150) is never accepted automatically: auto_accept_not_allowed, so it goes to the person.</text>

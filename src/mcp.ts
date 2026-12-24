@@ -156,7 +156,7 @@ interface Who {
 }
 
 export function createMcpServer(store: Store, media: { uri: string; index: () => unknown }) {
-  const server = new McpServer({ name: "example-air", version: "0.5.0" });
+  const server = new McpServer({ name: "example-air", version: "0.6.0" });
   const who = (extra: { authInfo?: { extra?: Record<string, unknown> } }) => (extra.authInfo?.extra ?? {}) as Who;
   const mine = (id: string, w: Who) => {
     const b = store.bookings.get(id);

@@ -1,19 +1,21 @@
 // npm run demo [-- --confirm=auto|prompt] [-- --consent=yes|no]
 //
-// An airline day with Agent Policy (agent-policy/0.5) at Example Air, printing each step:
+// An airline day with Agent Policy (agent-policy/0.6) at Example Air, printing each step:
 //   Alice, a gold Example Air Miles member, has her agent book a flight and change her seat with no prompt.
 //   Example Air then reaches her agent at the private inbox it made for this grant: a cancellation whose
-//   offers go to her (she picks one and approves it), a second one her own conditions let the agent accept
-//   alone, a diversion outside those conditions (back to her), and a paid upgrade the site refuses to let
-//   the agent accept alone. Carol is not a member, and her agent is refused an upgrade. Alice disconnects:
-//   the grant is revoked and the inbox closes, so the site stops sending.
+//   offers go to her (she picks one on Example Air's card: one touch), a second one her own conditions let
+//   the agent accept alone, a diversion outside those conditions (back to her), a paid upgrade the site
+//   refuses to let the agent accept alone, and a gate change that still arrives after her first access
+//   token has expired (the site checks the grant, not the token). Carol is not a member, and her agent is
+//   refused an upgrade. Alice disconnects: the grant is revoked and the inbox closes, so the site stops.
 import { createInterface } from "node:readline/promises";
 import { createHash } from "node:crypto";
 import { decodeJwt, decodeProtectedHeader } from "jose";
 import { startStack } from "./stack.ts";
 import { generateAgentKey } from "./keys.ts";
+import { tokenClock } from "./clock.ts";
 import { Agent, PolicyRefused, type EventRecord, type RefusalBody } from "./agent.ts";
-import type { ConfirmRequest } from "./auth-server.ts";
+import type { ConfirmRequest, DisplayChoice } from "./auth-server.ts";
 import type { EventOffer, SiteEvent } from "./events.ts";
 import type { Offer } from "./gateway.ts";
 
@@ -23,8 +25,8 @@ const confirmMode = flag("confirm", "auto");
 const consent = flag("consent", "yes") === "yes";
 /** --confirm=auto: the person declines the first request and approves the rest. */
 const script = [false];
-/** --confirm=auto: which offer the person picks in the agent's chat, scene by scene. */
-let pickScript: { pick: (offers: EventOffer[]) => EventOffer | undefined; text: string } = { pick: () => undefined, text: "takes none" };
+/** --confirm=auto: which offer the person picks on the site's card, scene by scene. */
+let pickScript: { pick: (offers: DisplayChoice[]) => DisplayChoice | undefined; text: string } = { pick: () => undefined, text: "takes none" };
 
 const c = { dim: "\x1b[2m", bold: "\x1b[1m", green: "\x1b[32m", red: "\x1b[31m", yellow: "\x1b[33m", cyan: "\x1b[36m", reset: "\x1b[0m" };
 let n = 0;
@@ -39,25 +41,17 @@ let personName = "Alice";
 const person = (msg: string) => console.log(`   ${c.yellow}[${personName}] ${msg}${c.reset}`);
 const site = (msg: string) => console.log(`   ${c.dim}[Example Air] ${msg}${c.reset}`);
 
-/** The agent asks its person which offer to take (SPEC §11.4: every offer goes to the person by default). */
-async function choose(ev: SiteEvent, offers: EventOffer[], whyNot: Record<string, string[]>, autoRefusal?: RefusalBody): Promise<string | undefined> {
+/**
+ * The agent tells its person the offers are on the site's card (SPEC §11.4: every offer goes to the person
+ * by default). It asks nothing itself: the pick on the card is the approval.
+ */
+function tell(ev: SiteEvent, offers: EventOffer[], whyNot: Record<string, string[]>, autoRefusal?: RefusalBody) {
   if (autoRefusal) {
     console.log(`   ${c.red}✘ automatic acceptance refused (tool result, isError): ${c.bold}${autoRefusal.reason}${c.reset}${c.red} — ${autoRefusal.detail}${c.reset}`);
-    info("so the agent puts the offer to Alice, as it would by default");
+    info(`so the agent puts the offer to ${personName}, as it would by default`);
   }
-  person(`agent asks in chat: "${ev.summary}. Which one?"`);
-  offers.forEach((o, i) =>
-    info(`${c.dim}   ${i + 1}. ${o.display.summary} · ${o.price.amount} ${o.price.currency} · held until ${o.hold_until.slice(11, 16)} UTC · not automatic: ${whyNot[o.offer_id].join("; ").replace(/^offer \S+: /, "")}${c.reset}`),
-  );
-  if (confirmMode === "prompt") {
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    const answer = await rl.question(`   ${c.yellow}[${personName}] which offer? [1-${offers.length}, or Enter for none] ${c.reset}`);
-    rl.close();
-    return offers[Number(answer) - 1]?.offer_id;
-  }
-  const o = pickScript.pick(offers);
-  person(`${pickScript.text} (--confirm=auto)`);
-  return o?.offer_id;
+  info(`[agent] tells ${personName} in chat: "${ev.summary}. Your options are on the ${personName === "Alice" ? "Example Air" : "site's"} card." Not automatic:`);
+  offers.forEach((o) => info(`${c.dim}   ${o.display.summary}: ${whyNot[o.offer_id].join("; ").replace(/^offer \S+: /, "")}${c.reset}`));
 }
 
 /** The site's own record of how an offer was accepted (SPEC §11.4: it can tell, and prove later). */
@@ -80,12 +74,25 @@ async function ask(question: string, auto: boolean, autoText: string): Promise<b
 
 /** The person's phone: the AS pushes the site's card (SPEC §5.5). */
 let approvalsSeen = 0;
-async function approve(req: ConfirmRequest, from: string): Promise<boolean> {
+async function approve(req: ConfirmRequest, from: string): Promise<boolean | string> {
   approvalsSeen++;
   await new Promise((r) => setTimeout(r, 100)); // let the agent print the refusal first
   const d = req.authorization_details[0].display;
   person(`push from the ${from} app: "${req.binding_message}"${d.amount !== undefined ? `, ${d.amount} ${d.currency}` : ""}`);
   info(`${c.dim}   card: ${d.items.map((i) => `${i.label}: ${i.value}`).join(" · ")} · agent ${req.authorization_details[0].agent}${c.reset}`);
+  if (d.choices) {
+    // SPEC §11.4: the event's offers are choices on the card; picking one is the approval (one touch).
+    d.choices.forEach((ch, i) => info(`${c.dim}     ${i + 1}. ${ch.summary} · ${ch.amount} ${ch.currency} · held until ${ch.hold_until.slice(11, 16)} UTC${c.reset}`));
+    if (confirmMode === "prompt") {
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      const answer = await rl.question(`   ${c.yellow}[${personName}] pick one with your passkey [1-${d.choices.length}, or Enter for none] ${c.reset}`);
+      rl.close();
+      return d.choices[Number(answer) - 1]?.offer_id ?? false;
+    }
+    const pick = pickScript.pick(d.choices);
+    person(`${pickScript.text}${pick ? ", with a passkey: one touch" : ""} (--confirm=auto)`);
+    return pick?.offer_id ?? false;
+  }
   const yes = script.shift() ?? true;
   return ask("approve with passkey?", yes, yes ? "approves with a passkey" : "wrong day, declines");
 }
@@ -114,7 +121,7 @@ function printEvent(rec: EventRecord) {
       `${how}: ` + (rec.offer!.action === "rebook" ? `${r.id} moved ${r.previous_flight} → ${r.flight_id}` : `${r.id} now ${r.cabin}, charged ${r.charged.amount} ${r.charged.currency}`),
     );
   }
-  if (rec.outcome === "declined-by-person") return info(`${tag} ${personName} said no${rec.detail ? ` (${rec.detail})` : ""}: nothing changed`);
+  if (rec.outcome === "declined-by-person") return info(`${tag} ${personName} said no on the card${rec.detail ? ` (${rec.detail})` : ""}: nothing changed`);
   if (rec.outcome === "refused") return info(`${tag} ${c.red}offer refused: ${rec.refusal!.reason} — ${rec.refusal!.detail}${c.reset}`);
   info(`${tag} ${rec.type}: ${rec.outcome}`);
 }
@@ -132,7 +139,7 @@ async function main() {
   const agent = new Agent(stack.operatorUrl, key);
   agent.inboxes = stack.inboxes;
   agent.onEvent = printEvent;
-  agent.askPerson = choose;
+  agent.onAsk = tell;
   console.log(`${c.dim}Example Air (and its loyalty sign-in): ${stack.siteUrl}   Acme ID: ${stack.authUrl}   agent operator: ${stack.operatorUrl} (served at ${stack.operatorLocalUrl})${c.reset}`);
   console.log(`${c.dim}agent key thumbprint (keyid / cnf.jkt): ${key.jkt}${c.reset}`);
 
@@ -282,14 +289,15 @@ async function main() {
     await agent.idle();
     ok(`checked the grant, sent to this grant's inbox; the agent verified the signature with the key from ${stack.siteUrl} (the origin of its grant), and acted on nothing: event text is data`);
 
-    step("Operations cancels EA100. The offers go to Alice: neither meets her rule. The inbox is flaky: one 503, then a lost ack");
+    step("Operations cancels EA100. The offers go to Alice: neither meets her rule. She picks on Example Air's card. The inbox is flaky: one 503, then a lost ack");
     stack.operator.failNext(1);
     stack.operator.dropNextAck();
-    pickScript = { pick: (offers) => offers.find((o) => o.args.flight === "EA104"), text: "picks EA104, the same day" };
+    pickScript = { pick: (offers) => offers.find((o) => /EA104/.test(o.summary)), text: "picks EA104, the same day" };
     const [r1] = await stack.site.cancelFlight("EA100");
     await agent.idle();
     info(`delivered after ${r1.sent[0].attempts.length} attempts; the agent acted once`);
     const first = agent.events.find((e) => e.outcome === "accepted-after-asking")!;
+    info(`one touch: the agent sent the first offer, the card listed both, and the status named her pick (${first.offer!.offer_id}); the proof's offer_id is the same`);
     siteRecord(stack.site.gateway.offers.get(first.offer!.offer_id));
 
     step("The agent tries the used offer again, and the other offer with changed arguments");
@@ -307,7 +315,7 @@ async function main() {
     siteRecord([...stack.site.gateway.offers.values()].find((o) => o.accepted?.how === "auto"));
 
     step("A ground stop at JFK delays EA106 by 4 hours. The only offer flies to Newark: outside her rule, so it goes to her");
-    pickScript = { pick: () => undefined, text: "says no: she needs JFK, and will wait" };
+    pickScript = { pick: () => undefined, text: "says no on the card: she needs JFK, and will wait" };
     await stack.site.disrupt(booking.id, { summary: "EA106 delayed 4 hours: ground stop at JFK", to: ["EA120"] });
     await agent.idle();
     const now = await agent.readResource(`bookings://${booking.id}`);
@@ -331,6 +339,22 @@ async function main() {
     await agent.idle();
     agent.localAutoCheck = true;
     info("(request_upgrade lists for $200; the offer's binding price replaced the quote)");
+
+    step("16 minutes later: Alice's first access token has expired. A gate change still reaches her agent");
+    const firstToken = agent.token!;
+    tokenClock.advance(16 * 60_000); // the demo moves the token clock (ASes and gateway) forward instead of waiting
+    const introspected = (await (await fetch(`${stack.memberAuthUrl}/oauth/introspect`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: firstToken }) })).json()) as any;
+    info(`introspection of her first token (exp ${new Date(Number(decodeJwt(firstToken).exp) * 1000).toISOString().slice(11, 16)} UTC): active=${introspected.active}; a site that checked the token would stop here`);
+    const gs = (await (await fetch(`${stack.memberAuthUrl}/oauth/grant-status`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ grant_id: agent.grantId, resource: policy.connect.mcp }) })).json()) as any;
+    info(`grant status for ${agent.grantId} (by grant id, not token): active=${gs.active} sub=${gs.sub} cnf.jkt=${String(gs.cnf?.jkt).slice(0, 8)}…`);
+    const late = await stack.site.publish("user:alice", "flight.gate_change", { summary: "EA106 now leaves from gate C3", flight: "EA106" });
+    await agent.idle();
+    ok(`delivered (${late.sent.length} sent, ${late.skipped.length} skipped): the site checked the grant, not the token, so events outlive the 15-minute token`);
+    const stale = await expectRefusal(() => agent.call("change_seat", { booking_id: booking.id, seat: "2C" }));
+    info(`calls still need a live token (${stale.body.reason}); the agent gets a new one from the same grant and carries on`);
+    await agent.refreshToken();
+    const seat2 = await agent.call("change_seat", { booking_id: booking.id, seat: "2C" });
+    ok(`${seat2.id} is now seat ${seat2.seat}, with a new token from grant ${decodeJwt(agent.token!).grant_id}`);
 
     part("Carol, who is not a member");
     personName = "Carol";

@@ -5,8 +5,9 @@
 //
 // It also receives the site's events (SPEC §11) at a private inbox it opens for each grant: it verifies the
 // site's signature, de-duplicates by `event_id`, and acts only on the structured offers, never on the
-// event text. By default every offer goes to the person; it accepts on its own only when the person's
-// `auto_accept` conditions hold (and the gateway checks them again).
+// event text. By default every offer goes to the person, on the site's own confirmation card, where picking
+// an offer is the approval (one touch); it accepts on its own only when the person's `auto_accept`
+// conditions hold (and the gateway checks them again).
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -52,6 +53,8 @@ export interface ConfirmationStatus {
   id: string;
   status: "pending" | "approved" | "denied" | "expired";
   proof?: string;
+  /** SPEC §5.2: for a card with choices, the offer the person picked. */
+  offer_id?: string;
 }
 
 interface AuthServerMetadata {
@@ -65,7 +68,7 @@ interface AuthServerMetadata {
 export interface EventRecord {
   event_id: string;
   type: string;
-  outcome: "duplicate" | "notified" | "auto-accepted" | "accepted-after-asking" | "declined-by-person" | "refused" | "rejected";
+  outcome: "duplicate" | "notified" | "held" | "auto-accepted" | "accepted-after-asking" | "declined-by-person" | "refused" | "rejected";
   summary?: string;
   offer?: EventOffer;
   result?: unknown;
@@ -78,10 +81,11 @@ export interface EventRecord {
 }
 
 /**
- * The agent's own way to ask its person which offer to take (chat, push…). `whyNotAuto` says, per
- * offer_id, why the person's conditions did not cover it. Returns the chosen offer_id, or nothing.
+ * Told when the agent puts an event's offers to the person (SPEC §11.4), so it can say so in its chat.
+ * `whyNotAuto` says, per offer_id, why the person's conditions did not cover it. Nothing is asked here:
+ * the person picks on the site's card, and that pick is the approval.
  */
-export type AskPerson = (event: SiteEvent, offers: EventOffer[], whyNotAuto: Record<string, string[]>, autoRefusal?: RefusalBody) => Promise<string | undefined>;
+export type OnAsk = (event: SiteEvent, offers: EventOffer[], whyNotAuto: Record<string, string[]>, autoRefusal?: RefusalBody) => void;
 
 export class Agent implements InboxHandler {
   /** The person's key-bound token, once we have one. */
@@ -110,8 +114,10 @@ export class Agent implements InboxHandler {
   signatureLifetime = 60;
   /** Our clock's error in seconds (tests use it to check the §3.2 clock skew allowance). */
   clockOffset = 0;
-  /** SPEC §11.4: asked when the person's `auto_accept` conditions do not cover an offer (the default). */
-  askPerson?: AskPerson;
+  /** SPEC §11.4: told when the person's `auto_accept` conditions do not cover the offers (the default). */
+  onAsk?: OnAsk;
+  /** `ask` (default): put offers to the person on the site's card. `hold`: do nothing with them (tests accept by hand). */
+  offerHandling: "ask" | "hold" = "ask";
   /** Fetch the site's key directory (to verify events). */
   fetchSiteDirectory: (url: string) => Promise<{ keys: JWK[] }> = async (url) => (await fetch(url)).json() as any;
   readonly events: EventRecord[] = [];
@@ -180,7 +186,7 @@ export class Agent implements InboxHandler {
   }
 
   async connect() {
-    this.client = new Client({ name: "demo-agent", version: "0.5.0" });
+    this.client = new Client({ name: "demo-agent", version: "0.6.0" });
     await this.client.connect(new StreamableHTTPClientTransport(new URL(this.policy!.connect.mcp), { fetch: this.signedFetch }));
     return this.client;
   }
@@ -388,14 +394,16 @@ export class Agent implements InboxHandler {
       }
     }
 
-    // The default (SPEC §11.4): the person decides. They pick an offer here, then approve it on the site's
-    // confirmation card (the site's push, or the link), which gives the proof.
-    const id = await this.askPerson?.(ev, offers, whyNot, autoRefusal);
-    const chosen = offers.find((o) => o.offer_id === id);
-    if (!chosen) {
-      this.record({ ...base, outcome: "declined-by-person", autoRefusal });
+    if (this.offerHandling === "hold") {
+      this.record({ ...base, outcome: "held", autoRefusal });
       return;
     }
+    // The default (SPEC §11.4): the person decides, in one touch. The agent calls with any one of the
+    // event's offers; the site answers needs_confirmation with a card listing every open offer from the
+    // event, the person picks one on it (the site's push, or the link), and that pick is the approval. The
+    // status says which offer was picked, and the proof is bound to it.
+    this.onAsk?.(ev, offers, whyNot, autoRefusal);
+    let chosen: EventOffer | undefined = offers[0];
     try {
       let proof: string | undefined;
       for (let round = 0; round < 2; round++) {
@@ -409,9 +417,12 @@ export class Agent implements InboxHandler {
           if (!(err instanceof PolicyRefused) || err.body.reason !== "needs_confirmation" || proof) throw err;
           const status = await this.waitForConfirmation(err.body.confirmation!.status_url, 20);
           if (status.status !== "approved") {
-            this.record({ ...base, outcome: "declined-by-person", offer: chosen, autoRefusal, detail: `confirmation ${status.status}` });
+            this.record({ ...base, outcome: "declined-by-person", autoRefusal, detail: `confirmation ${status.status}` });
             return;
           }
+          const picked = offers.find((o) => o.offer_id === (status.offer_id ?? chosen!.offer_id));
+          if (!picked) throw new PolicyRefused({ reason: "offer_invalid", detail: `the person picked ${status.offer_id}, which is not in this event` }, "tool-result");
+          chosen = picked;
           proof = status.proof;
         }
       }
