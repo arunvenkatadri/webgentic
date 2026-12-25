@@ -1,10 +1,22 @@
-# Agent Policy — draft v7 (2026-12-24)
+# Agent Policy — draft v8 (2026-12-25)
 
-`"spec": "agent-policy/0.8"`. This version adds a section on agents.txt (§12) and fixes the seven problems found building the v6 reference demo. The main one: an **automatic acceptance is checked against the person's rules as they are now** (§11.4), read from grant status for that call, not against the copy in the token, so a rule the person turns off stops at once instead of firing for up to the token's lifetime. Key directories are now fetched at most once a second per directory instead of on a per-address budget, a key can revoke itself at a site so a compromised key stops at once, refresh-token rotation is defined, an agent can cancel a confirmation it no longer needs, `client_id`s must be https, and each event type sets how long the person needs to decide (`min_decision`).
+`"spec": "agent-policy/0.9"`. This version fixes the eight problems found building the v7 reference demo. The main one: **one rule for where the person's permissions come from** (§7). The grant at the person's AS decides; a token carries a copy of it as of its `iat`. Every write and spend call, and every automatic acceptance, is checked against the newest answer about the grant that is still fresh (no older than the AS's `agent_policy_grant_max_age`, at most 60 seconds), and where that answer and the token differ, the answer wins. So a rule the person turns off, a limit they lower, or an action they remove takes effect within that max-age at every site, and at once at a site that is their AS. agents.txt can now say that requests must be signed (§12.2), a confirmation the agent cancels is withdrawn from the person's phone (§5.5), and new key directories are capped in total (§3.2).
 
 A site states, in one file, what it can do, how agents prove who they are and who they work for, and what they may do. It reuses MCP, Web Bot Auth (RFC 9421), OAuth (RFC 8707, 7591, 7009, 7662, 9396, 9728, CIBA) and AP2, and works alongside agents.txt (§12). It adds: a **policy vocabulary**, **binding the person's token to the agent's key**, a **confirmation flow**, **member tiers**, **events and offers**, and a **media index**.
 
 Key words MUST, SHOULD and MAY are as in RFC 2119.
+
+## What changed from v7
+| # | v7 problem | v8 fix |
+|---|---|---|
+| 1 | Calls read `actions` and `limits` from the token, but `auto_accept` from grant status: two sources for the person's permissions | §7 "Current permissions": the grant decides, and a token's `authorization_details` is a copy as of its `iat`. Write and spend calls (§4.2 steps 5 and 8) and automatic acceptance (§11.4) use the newest fresh answer, the token's copy or grant status. Where they differ the answer wins both ways: removed or lowered is refused, added is allowed. §6: `checked_against` (`token` or `grant_status`) and `token_out_of_date` on `action_not_allowed`, `over_limit` and `auto_accept_not_allowed`; the agent then refreshes. Reads use nothing from the grant |
+| 2 | Grant status was asked on every automatic acceptance, with no rule on reusing an answer | §7 "Reusing an answer": an AS states `agent_policy_grant_max_age` (0 to 60 s, default 60) in its RFC 8414 metadata; a site MAY rely on an answer that long, and a token's copy counts as an answer given at its `iat`. So a change takes effect at a site within that max-age; at once where the site is the AS (it states 0). No fresh answer and no grant status: `grant_status_unavailable` (new, in-band), or for an automatic acceptance `auto_accept_not_allowed`. Event deliveries still ask afresh each time (§11.1), and calls still introspect (§7), so revocation is never delayed by a kept answer |
+| 3 | agents.txt had no `Auth` value for a signed request, so an agent reading only agents.txt sent unsigned calls | §12.2: a top-level line `Agent-Policy-Signature: web-bot-auth; required=all` (or `required=auth`: only capabilities with an `Auth` line), which a stock parser keeps as metadata like `Agent-Policy:`. §6: an `invalid_signature` for an unsigned request carries `policy`, the policy file's URL |
+| 4 | CIBA can't withdraw a card, so the person could approve one the agent had cancelled | §5.5: an AS that supports `agent-policy-confirmation` MUST offer `agent_policy_backchannel_cancel_endpoint`; the site calls it when the agent cancels, and the person's app removes the card. Whatever the AS does, the site keeps the confirmation `cancelled` and never turns a later approval into a proof; §5.2: the `DELETE` answer says `withdrawn` |
+| 5 | The agents.txt mapping was lossy: `a_b` and `a-b` collide, and only `defaults.rate.anonymous` maps onto agents.txt rates | §12.2: action names MUST map to distinct capability ids (a site with a collision can't generate agents.txt); every agents.txt `Rate-Limit`, on a capability or under `Agent: *`, is read as an anonymous-agent rate, since that is all a User-Agent can identify |
+| 6 | The once-a-second fetch interval was per directory, so naming many directories still made the site fetch without bound | §1, §3.2: `defaults.rate.new_directories` caps, in total, fetches of directories the site has not fetched in the last day, before fetching (`rate_limited`). A site MAY instead fetch only from operators it lists |
+| 7 | Key self-revocation is per site, and the spec didn't say why | §7: stated as a trade-off: the operator SHOULD record the sites each key was used with, and a short directory `max-age` bounds the sites it forgets; a revocation list in the directory would not reach sites holding a cached copy |
+| 8 | Left open since v4 | §7: `agent_revoked` also covers reads that need a person (`principal: required`, `audience: members`); an inactive introspection answer is `agent_revoked` only after the site's own JWT checks pass. §11.4: an unknown condition fails closed; a call that sends both `Agent-Policy-Accept: auto` and a proof is `offer_invalid`, and the proof is not used up |
 
 ## What changed from v6
 | # | v6 problem | v7 fix |
@@ -83,7 +95,7 @@ Key words MUST, SHOULD and MAY are as in RFC 2119.
 
 ```json
 {
-  "spec": "agent-policy/0.8",
+  "spec": "agent-policy/0.9",
   "site": { "name": "Example Air", "origin": "https://example-air.com" },
 
   "connect": {
@@ -100,7 +112,7 @@ Key words MUST, SHOULD and MAY are as in RFC 2119.
   "defaults": {
     "unsigned": "deny",
     "anonymous_agents": "read-only",
-    "rate": { "unsigned": "10/min", "anonymous": "30/min", "with_principal": "120/min" }
+    "rate": { "unsigned": "10/min", "anonymous": "30/min", "with_principal": "120/min", "new_directories": "10/min" }
   },
 
   "methods": {
@@ -151,7 +163,7 @@ Key words MUST, SHOULD and MAY are as in RFC 2119.
   "terms":  "https://example-air.com/agent-terms"
 }
 ```
-Rates are written `<count>/<unit>`, where the unit is `sec`, `min`, `hour` or `day` (for example `120/min`). §4.2 step 1 says what each one is counted per. An event type's `hold` is how long its offers keep their terms by default, and `min_decision` the least time an offer must have left on its hold to be put to the person (§11.4); both are ISO 8601 durations.
+Rates are written `<count>/<unit>`, where the unit is `sec`, `min`, `hour` or `day` (for example `120/min`). §4.2 step 1 says what each one is counted per; `new_directories` is counted over all requests (§3.2). An event type's `hold` is how long its offers keep their terms by default, and `min_decision` the least time an offer must have left on its hold to be put to the person (§11.4); both are ISO 8601 durations.
 
 ## 2. Discover
 The agent fetches the file. Action names match the MCP server's `tools/list`, and resource patterns match `resources/templates/list`. Calling details live in MCP; this file holds only the rules. The authorization server is found through Protected Resource Metadata (RFC 9728), as in MCP authorization.
@@ -174,6 +186,8 @@ and MUST include a `nonce`. `expires` MUST be no more than 60 s after `created`.
 
 **Key directories.** The operator serves its directory with `Cache-Control: max-age` of at most 5 minutes, and sites cache it for that long. A request whose `keyid` is not in the cached copy (or with no cached copy) makes the site fetch the directory before anything is verified. So a site MUST fetch a given directory **at most once a second**, whatever the `keyid` or the address the request came from, and refuses a request whose key is not in a copy fetched less than a second ago with `rate_limited` and `Retry-After: 1`, without fetching. A flood of made-up keyids then costs the site one fetch a second per directory, and an honest operator's new key waits at most a second. Operators MUST publish a key in their directory before an instance uses it. A site MAY also limit fetches per IP address, but SHOULD set that limit high enough for many instances behind one address.
 
+**New directories.** `Signature-Agent` is chosen by the caller, so the once-a-second interval alone lets a caller name a new directory on each request (one per domain it controls) and make the site fetch each one. A site MUST therefore cap, **in total**, the fetches of directories it has not fetched successfully in the last day, at `defaults.rate.new_directories` (§1), whatever the address or keyid. Over the cap it refuses with `rate_limited` and `Retry-After`, without fetching. Directories it already knows don't count, so a flood of made-up operators delays only operators the site has never seen, and only while it lasts. A site MAY instead fetch only from operators it lists, and then refuses others with `invalid_signature`.
+
 A verifier that only checks plain Web Bot Auth will still accept these requests. A site that honours tokens MUST also check the extra components.
 
 ### 3.3 The person
@@ -181,7 +195,7 @@ A verifier that only checks plain Web Bot Auth will still accept these requests.
   - `aud` = the MCP resource URI (RFC 8707)
   - `sub` = the person; `act.sub` = the agent (§3.1); `cnf.jkt` = the agent key's thumbprint
   - `grant_id` = the person's grant to this agent (the unit of revocation and of grant status, §7)
-  - `authorization_details` (RFC 9396), `type: "agent-policy"`:
+  - `authorization_details` (RFC 9396), `type: "agent-policy"`, a copy of the grant as of the token's `iat` (§7 says when a site may rely on it):
     ```json
     [{ "type": "agent-policy",
        "actions": ["book_flight", "change_seat", "rebook"],
@@ -219,19 +233,19 @@ Events arrive when the site has something to say, often long after the agent's l
 | `require_person_limit` | `true`: the token must give a personal limit for this action |
 
 ### 4.2 Precedence
-1. **Rate limits**, first: `defaults.rate.unsigned` per IP address, before anything else; the key-directory fetch interval (§3.2) per directory, before a directory is fetched; `anonymous` per agent key, as soon as the signature checks out (a key's revocation of itself, §7, is not counted); `with_principal` per (person, agent key), as soon as the token's signature, expiry, audience and binding check out, and before introspection (§7). Every request counts, including ones refused by a later step.
+1. **Rate limits**, first: `defaults.rate.unsigned` per IP address, before anything else; the key-directory fetch interval (§3.2) per directory, and `new_directories` in total, before a directory is fetched; `anonymous` per agent key, as soon as the signature checks out (a key's revocation of itself, §7, is not counted); `with_principal` per (person, agent key), as soon as the token's signature, expiry, audience and binding check out, and before introspection (§7). Every request counts, including ones refused by a later step.
 2. **No signature**: `defaults.unsigned` (`deny` or `read-only`).
 3. **Signed, no person**: `defaults.anonymous_agents`. With `read-only`, any `write` or `spend` needs a person.
 4. **Members only**: an `audience: members` action without a valid membership is refused with `members_only`, before the token's action list is checked.
-5. **With a person**: write and spend actions MUST be listed in `authorization_details.actions`. Reads that an anonymous agent could make are allowed with or without the token, so agents have no reason to drop it.
+5. **With a person**: write and spend actions MUST be listed in the person's current `actions` (§7: the newest fresh answer about the grant). Reads that an anonymous agent could make are allowed with or without the token, so agents have no reason to drop it.
 6. **Tier overrides** (§10) apply; they can only relax `confirm` or raise `ceiling` for that action. They come before step 7 because they decide whether a confirmation is needed at all.
 7. **Offer or confirmation**: an offer acceptance (§11.4) or a confirmation proof (§5) is checked next, before limits.
-8. **The person's own limits** (§4.3) always apply, whatever the tier.
+8. **The person's own limits** (§4.3), as they are now (§7), always apply, whatever the tier.
 
 Why rate limits come first: `rate_limited` is an HTTP 429 for the whole request, so it cannot wait for the in-band checks on each message. Counting refused calls stops an agent from probing limits and actions for free. And checking before introspection, grant status or a new confirmation means a flood of calls costs the person's authorization server nothing and never reaches the person's phone. Each rate is checked as soon as the identity it is counted by is verified: the per-key rate cannot come before the signature is checked, or anyone could use up another agent's rate by naming its key.
 
 ### 4.3 Spending limits
-- Every applicable limit is checked **in its own period**: the site's ceiling (or tier ceiling) and the person's limit from the token or mandate. The call is refused (`over_limit`) if any of them would be exceeded.
+- Every applicable limit is checked **in its own period**: the site's ceiling (or tier ceiling) and the person's limit, from their grant as it is now (§7) or from the mandate. The call is refused (`over_limit`) if any of them would be exceeded.
 - The refusal reports the limit with the least left: `{ amount, currency, per, remaining }`, in the site's currency.
 - Checked against the site's own price, in `ceiling.currency`; any conversion is the site's job at its quoted rate.
 - `per: day` counts per (person, agent key) over a rolling 24 hours.
@@ -268,7 +282,7 @@ For an event's offers (§11.4), the card also has `display.choices`, one entry p
 ### 5.2 Status
 The agent polls `status_url` with signed GET requests and gets `pending`, `approved` (with a `proof` and, for a card with choices, the chosen `offer_id`), `denied`, `expired` or `cancelled`. Only the key that asked may read it: other keys get 404, and unsigned requests get 401.
 
-**Cancelling.** An agent that no longer needs a pending or approved confirmation (the person changed their mind in chat, or the agent found something else) MAY send a signed `DELETE` to `status_url`, with the same key. The confirmation ends as `cancelled`: its held spend is released at once (§4.3), its proof stops working, and the next matching call starts a new confirmation. A confirmation whose proof was used, or that was denied or expired, can't be cancelled (HTTP 409). The site SHOULD withdraw the card from the person's app if their AS lets it.
+**Cancelling.** An agent that no longer needs a pending or approved confirmation (the person changed their mind in chat, or the agent found something else) MAY send a signed `DELETE` to `status_url`, with the same key. The confirmation ends as `cancelled`: its held spend is released at once (§4.3), its proof stops working, and the next matching call starts a new confirmation. A confirmation whose proof was used, or that was denied or expired, can't be cancelled (HTTP 409). If it was pending, the site withdraws the card from the person's app (§5.5), and the answer says whether it could: `{ "id": "c_81f", "status": "cancelled", "withdrawn": true }`.
 
 ### 5.3 Outcomes on the next call
 The gateway checks the confirmation proof **before** limits.
@@ -290,18 +304,19 @@ A JWS from the site, `typ: agent-policy-confirmation+jwt`, with claims `sub`, `c
 The agent never drives a browser to get an approval.
 - **The site as a client.** CIBA, introspection and grant status (§7) all need the site to be an OAuth client of the person's AS: one client per site, registered by dynamic client registration (RFC 7591) or by a Client ID Metadata Document whose URL is the `client_id` and which lists the site's keys. A `client_id` MUST be an https URL on the site's origin, and an AS MUST refuse any other (`invalid_client`); §9 has the one exception, for local development. The site authenticates every such call with `private_key_jwt` (RFC 7523). An AS answers an unknown or unauthenticated caller with `401 invalid_client`, and never says whether a grant or token exists.
 - **Push (primary).** The site sends a CIBA request to the person's authorization server, as that client. `binding_message` holds `display.summary` only; the full `display` card travels in the CIBA request's `authorization_details` with `type: "agent-policy-confirmation"`, which the AS lists in `authorization_details_types_supported`. The person's app draws a standard card (with `choices`, a list to pick from), and the person approves, or picks, with a passkey or biometric. The AS reports the approval, with the chosen `offer_id` for a card with choices, and the **site** then issues the proof in §5.4.
-- **When the site is the person's AS** (the member case in §10), no cross-registration is needed: the site pushes to its own app.
+- **Withdrawing a card.** CIBA has no way to take a request back, so an AS that lists `agent-policy-confirmation` in `authorization_details_types_supported` MUST also offer `agent_policy_backchannel_cancel_endpoint` in its RFC 8414 metadata. When the agent cancels a pending confirmation (§5.2), the site POSTs `auth_req_id` there, authenticated as its client; another client's `auth_req_id` is `404`. The AS removes the card from the person's app (or, if it can't reach the app, shows it as "cancelled by the agent, nothing to do" when it is opened), answers `{ "status": "cancelled" }`, and from then on never reports an approval or a pick for that request. A request the person already answered is left as it is, and the AS answers with that status. Whatever the AS does, and with an AS that has no such endpoint, **the site's record decides**: a cancelled confirmation stays cancelled, an approval reported for it later is ignored and never becomes a proof, and its link page (below) says it was cancelled. So a tap on a stale card can't do anything.
+- **When the site is the person's AS** (the member case in §10), no cross-registration is needed: the site pushes to its own app, and withdraws from it.
 - **Link (fallback).** `confirmation.url` is a short-lived page the agent passes to the person in its chat or as a QR code. The person signs in on that page (at the site, or at their AS) and approves. The agent forwards the link and never opens it.
 
 ## 6. Refusals
 | reason | when | delivery |
 |---|---|---|
-| `invalid_signature` | unsigned when signing is required, unknown key, expired, nonce replayed, required component missing | HTTP 401 |
+| `invalid_signature` | unsigned when signing is required, unknown key, expired, nonce replayed, required component missing | HTTP 401 (for an unsigned request, with `policy`) |
 | `invalid_token` | expired, malformed, wrong `aud` or bad signature (a revoked grant is `agent_revoked`, §7) | HTTP 401 + `WWW-Authenticate` |
 | `binding_mismatch` | token `cnf.jkt` ≠ signing key | HTTP 401 |
-| `rate_limited` | over the rate, or the key's directory was fetched less than a second ago (§3.2) | HTTP 429 + `Retry-After` |
+| `rate_limited` | over the rate, the key's directory was fetched less than a second ago, or too many new directories (§3.2) | HTTP 429 + `Retry-After` |
 | `missing_principal` | needs a person, none given | in-band |
-| `action_not_allowed` | write/spend action not listed in the token | in-band |
+| `action_not_allowed` | write/spend action not in the person's current `actions` (§7) | in-band |
 | `members_only` | `audience: members` and no valid membership | in-band |
 | `unknown_action` | not covered by the policy | in-band |
 | `over_limit` | above a limit (§4.3) | in-band |
@@ -309,7 +324,8 @@ The agent never drives a browser to get an approval.
 | `confirmation_denied` | the person said no | in-band |
 | `confirmation_mismatch` | proof expired, used, wrong key, wrong arguments, wrong offer, or its confirmation was cancelled | in-band |
 | `offer_invalid` | offer expired, used, not for this person and key, or arguments changed (§11) | in-band |
-| `auto_accept_not_allowed` | accepted automatically but outside the person's current `auto_accept` conditions (from grant status, §11.4), grant status could not be had, or the offer costs money | in-band |
+| `auto_accept_not_allowed` | accepted automatically but outside the person's current `auto_accept` conditions (§7, §11.4), no fresh answer about the grant could be had, or the offer costs money | in-band |
+| `grant_status_unavailable` | a write or spend call, the site has no fresh answer about the grant, and grant status did not answer (§7) | in-band, with `retry_after` |
 | `agent_revoked` | this grant was revoked at this site | in-band |
 
 **In-band** means: for `tools/call`, a tool result with `isError: true`, with the body in `structuredContent` and the same text in `content`. For any other method, a JSON-RPC error with code `-32040` and the body in `data`.
@@ -319,21 +335,25 @@ Body:
 { "agent_policy_refusal": { "reason": "over_limit", "detail": "1250 USD is over the person's limit",
     "limit": { "amount": 500, "currency": "USD", "per": "day", "remaining": 80 } } }
 ```
-Optional fields depend on the reason: `confirmation`, `authorization` (the RFC 9728 metadata URL), `limit`, `retry_after`, and for `auto_accept_not_allowed`, `checked_against: "grant_status"`.
+Optional fields depend on the reason: `confirmation`, `authorization` (the RFC 9728 metadata URL), `limit`, `retry_after`, and `policy` (the policy file's URL, on `invalid_signature` for an unsigned request, §12.2). On `action_not_allowed`, `over_limit` and `auto_accept_not_allowed`, `checked_against` says which answer about the grant decided (`"token"` or `"grant_status"`, §7), and `token_out_of_date: true` says the grant now differs from the token's copy on this point: the agent SHOULD refresh (§3.4).
 
 ## 7. Revocation
 - **Unit: the grant.** Every token carries `grant_id`. Revocation applies to a grant, so new tokens from the same grant are refused too. A new consent creates a new `grant_id`; that is how a person "rebinds".
 - **At the person's AS (primary):** RFC 7009. Sites MUST support token introspection (RFC 7662) for tokens they did not issue, and MAY also use token status lists. A token whose grant was revoked is refused with `agent_revoked` (see the check order below).
 - **At the site (convenience):** `POST revoke.endpoint` with the bound token in `Authorization`, signed as in §3.2. The site revokes the grant locally (later calls get `agent_revoked`) and SHOULD forward the revocation to the AS (RFC 7009) so other sites see it.
-- **Grant status:** introspection answers about one token, and access tokens are short-lived, so it cannot say whether a grant is still active after its last token has expired. An AS that issues tokens with `events` (§11.1) MUST offer a grant status endpoint, listed in its RFC 8414 metadata as `agent_policy_grant_status_endpoint`. The site POSTs `grant_id` and `resource` (its MCP URI), authenticated as its client (§5.5). The AS answers only about grants whose `resource` is on the client's own origin: `{ "active": true, "grant_id": "…", "sub": "…", "act": { "sub": "…" }, "cnf": { "jkt": "…" }, "resource": "…", "authorization_details": […] }`, or just `{ "active": false }` for a grant that is revoked, unknown or for another client's resource. `authorization_details` is what the grant allows **now**, and is authoritative for event deliveries (§11.1) and for automatic acceptance (§11.4): the person MAY change which event types they get, and the `auto_accept` rules, at their AS without a new consent, and new tokens carry the change. Introspection is scoped the same way: only for tokens whose `aud` is on the client's origin. A token status list with one entry per grant MAY be used instead. Calls still use introspection, per token.
-- **Check order:** a site checks its own revocation list first, then the AS (introspection or status list for a call, grant status for an event delivery). A grant revoked at this site or at the AS is refused in-band with `agent_revoked`; `invalid_token` is kept for tokens that are expired, malformed or for another audience.
-- `agent_revoked` covers write and spend actions and member-only reads. Reads an anonymous agent could make still work, so agents have no reason to drop the token.
+- **Grant status:** introspection answers about one token, and access tokens are short-lived, so it cannot say whether a grant is still active after its last token has expired. An AS that issues tokens with `events` (§11.1) MUST offer a grant status endpoint, listed in its RFC 8414 metadata as `agent_policy_grant_status_endpoint`. The site POSTs `grant_id` and `resource` (its MCP URI), authenticated as its client (§5.5). The AS answers only about grants whose `resource` is on the client's own origin: `{ "active": true, "grant_id": "…", "sub": "…", "act": { "sub": "…" }, "cnf": { "jkt": "…" }, "resource": "…", "authorization_details": […] }`, or just `{ "active": false }` for a grant that is revoked, unknown or for another client's resource. `authorization_details` is what the grant allows **now**: the person MAY change their `actions`, `limits`, event types and `auto_accept` rules at their AS without a new consent, and new tokens carry the change. Introspection is scoped the same way: only for tokens whose `aud` is on the client's origin. A token status list with one entry per grant MAY be used instead of grant status for revocation, but it doesn't say what the grant allows.
+- **Current permissions: the grant decides.** The person's permissions are the grant's `authorization_details` as their AS holds them. A token's `authorization_details` is a copy, given at its `iat`; a grant status answer is a copy given when it was answered. For every check that reads them (a write or spend's `actions` and `limits`, §4.2 steps 5 and 8; `auto_accept`, §11.4) the site uses the **newest fresh** answer it has, whichever kind it is, and if it has none it asks grant status before deciding, and keeps the answer. The answer MUST name the same `sub`, `act.sub` and `cnf.jkt` as the token; if it doesn't, or the grant is not active, the call is `agent_revoked`.
+- **When the token and the answer differ, the answer wins**, in both directions. An action the person removed, or a limit they lowered, is refused though the token still has it; an action they added, or a limit they raised, is allowed though the token lacks it. The refusal says `checked_against: "grant_status"` and `token_out_of_date: true` (§6), and the agent SHOULD refresh (§3.4) so its own copy, and its next token, match. Reads an anonymous agent could make use nothing from the grant. `membership` (§10) is not a permission: it comes from the token.
+- **Reusing an answer.** An AS states, in its RFC 8414 metadata, `agent_policy_grant_max_age`: how many seconds a site may rely on an answer about one of its grants, from 0 to 60 (default 60). An answer is fresh while it is younger than that, counting a token's copy from its `iat`. So, for calls, a change the person makes at their AS takes effect at every site **within that max-age** (at most a minute), and **at once** at a site that is the person's AS (§10), which states 0 because it reads the grant itself. An AS that wants every change to take effect at once states 0, and then every write and spend costs one grant status call. If there is no fresh answer and grant status doesn't answer, the site fails closed: a write or spend is `grant_status_unavailable` (with `retry_after`), and an automatic acceptance is `auto_accept_not_allowed`, so the offer goes to the person. A kept answer never delays revocation: calls still introspect the token (below), and event deliveries ask grant status afresh each time (§11.1).
+- **Check order:** a site checks the token itself first (signature, expiry, audience, binding: §3.3), then its own revocation list, then the AS (introspection or status list for a call, grant status for an event delivery). A grant revoked at this site or at the AS is refused in-band with `agent_revoked`. Because the site's own checks came first, an inactive introspection answer for a token that passed them means the grant was revoked; a token that fails them is `invalid_token` (expired, malformed or for another audience), whatever introspection would say.
+- `agent_revoked` covers write and spend actions and every read that needs a person: `principal: required` (for example `bookings://{id}`) and `audience: members`. Reads an anonymous agent could make still work, so agents have no reason to drop the token.
 - Revoking a grant also closes its event inboxes (§11.1).
 - **Key compromise:** the operator removes the key from its Web Bot Auth directory or CIMD `jwks`. A site refuses it with `invalid_signature` once its cached copy of the directory expires, which takes up to the directory's `max-age` (§3.2): until then the key can still make the requests an anonymous agent could. To stop it at once, the key **revokes itself** at each site it was used with:
   - `POST revoke.endpoint` with no token and the body `{ "key": "<keyid>" }`, signed by that key as in §3.2 (covering `content-digest`, with a `nonce`). A request that names another key is refused (`invalid_signature`): only a key can revoke itself, so nobody can revoke someone else's key, and a thief holding it can only stop it working.
   - The site refuses that key with `invalid_signature` from then on, before fetching any directory, and keeps it refused at least until its cached directory no longer lists the key.
   - It is not counted against the key's rate (§4.2 step 1), so a thief can't use the rate up to block it.
   - The operator then revokes the grants the key holds, which stops it acting for people at every site.
+  - **Why per site.** Self-revocation needs the operator to remember every site a key was used with, and to still hold the key; a site it forgets keeps accepting the key's anonymous requests until its cached directory expires. The operator SHOULD keep that record, and SHOULD serve a short directory `max-age`, which bounds what it forgets. A revocation list published in the directory would not help: the sites that need it are exactly those holding a cached copy, which they don't refetch. The grants the key holds are revoked at the AS, which every site checks, so the key can never act for a person once that is done.
 
 ## 8. Media index
 `/.well-known/media-index.json`, also exposed as an MCP resource whose URI is that https URL.
@@ -381,7 +401,7 @@ For delays, gate changes and upgrades, the site needs to reach the person's agen
 - When the person grants a token, the agent creates a **private inbox URL for that grant** and sends it in the consent request. The AS puts it in `authorization_details.events[type].inbox`. A grant has one inbox URL, the same for every type; the AS refuses different ones.
 - An inbox URL is unguessable, works only for that grant, and is closed by the agent when the person disconnects or the grant is revoked. Messages to a closed inbox get `410 Gone`, and the site MUST then stop sending to it.
 - The person chooses which event types to receive. A site MUST NOT send other types.
-- Before each delivery, the site MUST check the grant is still active: its own revocation list, then the AS's grant status (§7), asked by `grant_id`, not with a token. The answer MUST name the same `sub`, `act.sub` and `cnf.jkt` the site learned the grant with, and the site sends only the types its `authorization_details` lists now, to the inbox it names. So events keep flowing after the grant's access tokens have expired, and stop when the grant is revoked. Token introspection is not a substitute: an expired token is inactive though its grant is not.
+- Before each delivery, the site MUST check the grant is still active: its own revocation list, then the AS's grant status (§7), asked by `grant_id`, not with a token, and **afresh**: an answer it keeps for calls (§7) is not reused for a delivery. The answer MUST name the same `sub`, `act.sub` and `cnf.jkt` the site learned the grant with, and the site sends only the types its `authorization_details` lists now, to the inbox it names. So events keep flowing after the grant's access tokens have expired, and stop when the grant is revoked. Token introspection is not a substitute: an expired token is inactive though its grant is not.
 - Per-grant inboxes mean the operator never routes on unverified fields: the URL itself says which grant a message is for.
 
 ### 11.2 The event
@@ -422,11 +442,12 @@ The agent accepts by making the normal signed MCP call for the offer's `action` 
 | **The person said yes** (the default) | the offer id and a confirmation proof (§5), obtained by putting the event's offers to the person through the site's confirmation flow | the proof's `offer_id`, action and args match this offer |
 | **Automatically** (opt-in) | the offer id and `Agent-Policy-Accept: auto` | the person's `auto_accept` for this event type **as it is now** (grant status, below) names this action, every condition holds against the offer's `facts`, and `price.amount` is 0 |
 
-- **The person's current rules decide.** Before it accepts automatically, the site MUST ask the AS's grant status (§7) for this call, by `grant_id`, and check the `auto_accept` in the answer's `authorization_details`, not the copy in the token: the person may have changed or turned off the rule at their AS since the token was issued. The answer MUST name the same `sub`, `act.sub` and `cnf.jkt` as the token. If the rule is gone, the grant is not active, or the AS does not answer, the refusal is `auto_accept_not_allowed` (with `checked_against: "grant_status"`), and the agent puts the offer to the person as by default. An agent whose own copy said yes SHOULD refresh (§3.4) to get the person's current rules.
+- **The person's current rules decide.** The `auto_accept` checked is the person's as it is now, from the newest fresh answer about the grant (§7): the token's copy only while it is fresh, otherwise grant status. If the rule is gone, the grant is not active, or there is no fresh answer and the AS does not answer, the refusal is `auto_accept_not_allowed` (with `checked_against`, and `token_out_of_date` where the token's copy differs), and the agent puts the offer to the person as by default. An agent whose own copy said yes SHOULD refresh (§3.4) to get the person's current rules. A rule the person turns off stops firing within their AS's `agent_policy_grant_max_age`, and at once where the site is their AS.
+- **One way of deciding per call.** A call MUST NOT carry both `Agent-Policy-Accept: auto` and a confirmation proof; the gateway refuses it with `offer_invalid` and the proof is not used up. So the site's record of who decided is never ambiguous.
 - **Time to decide.** An offer goes on a card only with at least its event type's `min_decision` left before its `hold_until`. `min_decision` defaults to `PT2M`, a lower value counts as `PT2M`, and it MUST be shorter than the type's `hold`. A seat on a flight leaving in an hour and a hotel room next month need different values.
 - **One touch for several offers.** The agent calls with any one open offer from the event and its exact args; it only names the event. The site answers `needs_confirmation` with one confirmation whose `display.choices` lists every open offer from that event that could run: priced and within limits (§4.3, counting held spend), and with at least `min_decision` left before its `hold_until`. That holds whether or not the offer the agent sent is among them; the call is refused only if none qualifies, with the refusal the sent offer would get (`over_limit`, or `offer_invalid` for a hold that has ended or has less than `min_decision` left). While it is pending, a call with any offer from the event gets the same confirmation. The person picks one on the card; that pick is the approval. The status (§5.2) names the chosen `offer_id`, the proof is for that offer (§5.4), and the agent then calls with that offer's args. Declining the card declines every offer on it. The agent does not ask in its own chat first; it MAY tell the person the card is waiting.
 - **Paid offers always go to the person.** An automatic acceptance of an offer with a non-zero price is refused (`auto_accept_not_allowed`).
-- **Conditions are required.** An `auto_accept` entry with no conditions is invalid. Defined conditions, each checked against the offer's `facts` (a fact it needs that is missing makes it fail); sites MAY define more in their policy file:
+- **Conditions are required.** An `auto_accept` entry with no conditions is invalid. Defined conditions, each checked against the offer's `facts` (a fact it needs that is missing makes it fail); sites MAY define more in their policy file. A condition the site does not define **fails** (fails closed): the offer goes to the person.
   - `same_day`: `departs` and `original_departs` fall on the same calendar date, both read in the UTC offset of `original_departs` (the original departure airport's, the day the person planned to travel), even if the new flight leaves from another airport.
   - `same_destination`: `destination` equals `original_destination`.
   - `max_later` (ISO 8601 duration): `later_by` (departure to departure) is no more than this.
@@ -459,12 +480,23 @@ A site SHOULD generate agents.txt from this file and its MCP `tools/list`, not w
 | `Method` | | `POST` (MCP streamable HTTP) |
 | `Param` | the tool's `inputSchema` in `tools/list` | one per property, location `body`, `required` as in the schema |
 | `OpenAPI` | | not used for MCP actions; if present it MUST describe the same arguments |
-| `Auth`, `Auth-Endpoint` | `principal` (§4.1), the authorization servers (§2) | `oauth2` with the first listed AS's token endpoint for `principal: required`; otherwise none. agents.txt has no value for a signed request (§3.2), so `Auth` never says it: `Auth-Docs` (§12.1) does |
+| `Auth`, `Auth-Endpoint` | `principal` (§4.1), the authorization servers (§2) | `oauth2` with the first listed AS's token endpoint for `principal: required`; otherwise none. agents.txt has no value for a signed request (§3.2), so `Auth` never says it: the `Agent-Policy-Signature` line does (below) |
 | `Scopes` | `authorization_details.actions` (§3.3) | not used: the person's token lists actions, not scopes |
-| `Rate-Limit` under `Agent: *` | `defaults.rate.anonymous` | `30/min` is written `30/minute`. An agent known only by its User-Agent is, at best, a signed agent with no person; `with_principal` and `unsigned` have no agents.txt counterpart |
+| `Rate-Limit` under `Agent: *` | `defaults.rate.anonymous` | `30/min` is written `30/minute`. An agent known only by its User-Agent is, at best, a signed agent with no person; `with_principal`, `unsigned` and `new_directories` have no agents.txt counterpart |
 | `Description` | the tool's `description` | |
 
 `Agent:` blocks, `Allow` and `Disallow` have no counterpart: a site MUST NOT relax any rule of this file because of a User-Agent.
+
+**Capability ids.** Action names SHOULD use only lowercase letters, digits and `_`, and two actions MUST NOT map to the same capability id (`a_b` and `a-b`). A site whose actions collide, or that has an action with no valid id, can't generate agents.txt from this file and MUST NOT publish one by hand that names only one of them.
+
+**Rates.** Every agents.txt `Rate-Limit`, on a capability or under `Agent: *`, is read as a limit on **anonymous** agents (signed, no person) for that capability: a User-Agent can't identify a key or a person, so agents.txt can't say anything about `with_principal`. A capability `Rate-Limit` is therefore a per-action anonymous rate, which this file has no field for; it is honoured under §12.3 and is otherwise lost.
+
+**Signed requests.** agents.txt's `Auth` types (`none`, `api-key`, `bearer-token`, `oauth2`, `hmac`) have no value for an HTTP message signature, and a capability that needs only a signature would show the default `none`. So a site says it with a top-level line, which a stock parser keeps as metadata exactly as it keeps `Agent-Policy:` (§12.1), so it breaks no parser:
+
+```
+Agent-Policy-Signature: web-bot-auth; required=all
+```
+`required=all` means every capability's requests need one Web Bot Auth signature (§3.2): the site's `defaults.unsigned` is `deny`. `required=auth` means only the capabilities that have an `Auth` line (those that carry a person's token): `defaults.unsigned` is `read-only`. An agent that reads the line signs as §3.2 says; an agent that ignores it gets `invalid_signature`, whose body carries `policy`, the policy file's URL (§6). If agents.txt gains an `Auth` value for HTTP message signatures, the generator writes that too, and the line stays for older parsers.
 
 ### 12.3 When they disagree
 This file wins: it is the one the gateway enforces. An agent uses its endpoint, protocol, arguments and rules whatever agents.txt says; a capability that names no action here is not callable (`unknown_action`); an action agents.txt leaves out is governed by this file alone. **Rate limits are the exception: the stricter applies.** An agent keeps to the lower of an agents.txt `Rate-Limit` (on the capability or under `Agent: *`) and the matching rate here, and a site SHOULD enforce the lower one too, or fix the file.
@@ -477,4 +509,4 @@ Signed identity (§3.1, §3.2; agents.txt's User-Agent is self-declared); the pe
 - Agent → sub-agent delegation: nested `act` claims, or a new token per hop?
 - Which `auto_accept` conditions should be standard beyond travel (hotels, deliveries, banking)?
 - Where to submit: identity, signing and binding to the IETF Web Bot Auth group; the policy file, tiers and events as an MCP extension.
-- Should agents.txt gain an `Auth` value for HTTP message signatures, so a capability can say it needs a signed request (§12.2)?
+- Propose to agents.txt an `Auth` value for HTTP message signatures (and a way to say rates per key), so §12.2's `Agent-Policy-Signature` line and its rate rule can retire.

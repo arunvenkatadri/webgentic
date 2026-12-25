@@ -1,5 +1,6 @@
-// Gateway checks against SPEC.md (agent-policy/0.8): signature profile, token, binding, permit, limits,
-// confirmation, revocation, refusal delivery, the well-known files, members (§10) and events (§11).
+// Gateway checks against SPEC.md (agent-policy/0.9): signature profile, token, binding, permit, limits,
+// confirmation, revocation, refusal delivery, the well-known files, members (§10), events (§11), agents.txt
+// (§12), and one test per v8 fix (the "v8 fixes" suites).
 import { test, before, after, beforeEach, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -12,13 +13,13 @@ import type { AddressInfo } from "node:net";
 import express from "express";
 import { startStack, MEMBERS } from "../src/stack.ts";
 import { createAuthServer } from "../src/auth-server.ts";
-import { capabilityId, fromAgentsTxtRate, paramsFromSchema, parseAgentsTxt, policyPointer, reconcile, toAgentsTxtRate, type AgentsJson, type ToolInfo } from "../src/agents-txt.ts";
+import { buildAgentsJson, capabilityId, fromAgentsTxtRate, needsSignature, paramsFromSchema, parseAgentsTxt, policyPointer, reconcile, renderAgentsTxt, signatureRequirement, toAgentsTxtRate, type AgentsJson, type ToolInfo } from "../src/agents-txt.ts";
 import { argsHash, generateAgentKey } from "../src/keys.ts";
 import { Agent, PolicyRefused, type GrantRequest, type RefusalBody } from "../src/agent.ts";
 import { MEDIA_KINDS } from "../src/site.ts";
 import { EventOutbox, type SiteEvent } from "../src/events.ts";
 import type { ConfirmRequest } from "../src/auth-server.ts";
-import { autoAcceptFailures, durationMs, isoDuration, localDateIn, minDecisionMs } from "../src/policy.ts";
+import { autoAcceptFailures, buildPolicy, durationMs, isoDuration, localDateIn, minDecisionMs } from "../src/policy.ts";
 import { tokenClock } from "../src/clock.ts";
 
 type Stack = Awaited<ReturnType<typeof startStack>>;
@@ -28,10 +29,13 @@ let answer = true;
 /** On a card with choices (SPEC §11.4), which offer the person picks; unset: `answer` (true takes the only choice). */
 let pick: ((r: ConfirmRequest) => string | undefined) | undefined;
 let gate: Promise<void> = Promise.resolve();
+/** SPEC §5.5 (v8): cards the AS took off the person's phone. */
+let withdrawals: ConfirmRequest[] = [];
 
 before(async () => {
   stack = await startStack({
     directoryRefetchMs: 0, // many agents with new keys, one after another; §3.2's interval has its own test
+    withdraw: (r) => withdrawals.push(r),
     approve: async (r) => {
       approvals.push(r);
       await gate;
@@ -200,9 +204,9 @@ describe("well-known files (SPEC §1, §2, §8, §11.1)", () => {
     ]);
   });
 
-  test("SPEC.md is agent-policy/0.8 and its cross-references resolve (sections, and the §4.2 steps §10 points at)", () => {
+  test("SPEC.md is agent-policy/0.9 and its cross-references resolve (sections, and the §4.2 steps §10 points at)", () => {
     const spec = readFileSync(new URL("../SPEC.md", import.meta.url), "utf8");
-    assert.match(spec, /"spec": "agent-policy\/0\.8"/);
+    assert.match(spec, /"spec": "agent-policy\/0\.9"/);
     const sections = new Set([...spec.matchAll(/^#{2,3} (\d+(?:\.\d+)?)[. ]/gm)].map((m) => m[1]));
     const missing = [...spec.matchAll(/§(\d+(?:\.\d+)?)/g)].map((m) => m[1]).filter((r) => !sections.has(r));
     assert.deepEqual([...new Set(missing)], []);
@@ -1462,6 +1466,37 @@ describe("events and offers (SPEC §11)", () => {
     b.agent.accept = "auto";
     assert.equal((await b.agent.call("rebook", o.args)).flight_id, "EA104");
   });
+
+  test("v8 §11.4: Agent-Policy-Accept: auto together with a proof is offer_invalid, and the proof is not used up", async () => {
+    const { agent, booking } = await traveller(ASK);
+    agent.offerHandling = "hold";
+    await cancelEA100(agent, booking, ["EA104"]);
+    const [o] = offersFor(booking.id);
+    pick = (r) => choicesOn(r)[0]?.offer_id;
+    const asked = await accept(agent, o);
+    const status = await agent.waitForConfirmation(asked.body.confirmation!.status_url, 10);
+    assert.equal(status.status, "approved");
+    const both = await accept(agent, o, { auto: "auto", proof: status.proof });
+    assert.equal(both.body.reason, "offer_invalid");
+    assert.match(both.body.detail, /not both/);
+    // the same proof, alone, still accepts the offer, and the site records that the person decided
+    agent.offer = o.offer_id;
+    agent.confirmation = status.proof;
+    assert.equal((await agent.call("rebook", o.args)).flight_id, "EA104");
+    assert.equal(stack.site.gateway.offers.get(o.offer_id)!.accepted!.how, "person");
+  });
+
+  test("v8 §7, §11.4: an unknown condition in the person's current rules fails closed (the offer goes to the person)", async () => {
+    const { agent, booking } = await traveller();
+    stack.authControls.member.setEvents(agent.grantId!, { "flight.disruption": { auto_accept: { rebook: { ...RULE, same_terminal: true } as any } } });
+    agent.offerHandling = "hold";
+    await cancelEA100(agent, booking, ["EA104"]);
+    const [o] = offersFor(booking.id);
+    const e = await accept(agent, o, { auto: "auto" });
+    assert.equal(e.body.reason, "auto_accept_not_allowed");
+    assert.match(e.body.detail, /unknown condition same_terminal/);
+    assert.equal(e.body.token_out_of_date, true);
+  });
 });
 
 describe("v6 fixes outside events", () => {
@@ -1631,7 +1666,7 @@ describe("v7 fixes outside events", () => {
       const other = await newAgent({ connect: false });
       assert.equal((await other.cancelConfirmation(card.body.confirmation!.status_url)).status, 404);
       const out = await agent.cancelConfirmation(card.body.confirmation!.status_url);
-      assert.deepEqual(out.body, { id: card.body.confirmation!.id, status: "cancelled" });
+      assert.deepEqual(out.body, { id: card.body.confirmation!.id, status: "cancelled", withdrawn: true }); // v8: and the card left the phone
       assert.equal((await agent.waitForConfirmation(card.body.confirmation!.status_url, 10)).status, "cancelled");
       // the $420 is free again: the $390 booking now goes to the person, not over_limit
       const next = await refusal(() => agent.call("book_flight", { flight_id: "EA210" }));
@@ -1726,7 +1761,7 @@ describe("agents.txt (SPEC §12)", () => {
     const agent = new Agent(stack.operatorUrl, key);
     const { pointer, policy } = await agent.discoverFromAgentsTxt(stack.siteUrl);
     assert.equal(pointer, `${stack.siteUrl}/.well-known/agent-policy.json`);
-    assert.equal(policy.spec, "agent-policy/0.8");
+    assert.equal(policy.spec, "agent-policy/0.9");
     assert.deepEqual(agent.authServers.map((a) => a.issuer), [stack.memberAuthUrl, stack.authUrl]);
     await agent.connect();
     assert.deepEqual((await agent.reconcileAgentsTxt()).conflicts, []);
@@ -1916,5 +1951,182 @@ describe("revocation (SPEC §7)", () => {
     assert.equal(await attempt(() => agent.call("search_flights", { from: "SFO", to: "JFK" })), "invalid_signature");
     agent.token = undefined;
     assert.equal(await attempt(() => agent.call("search_flights", { from: "SFO", to: "JFK" })), "invalid_signature");
+  });
+});
+
+describe("v8 fixes", () => {
+  test("§7 (1): write and spend follow the person's permissions as they are now; the token's copy loses where they differ, both ways", async () => {
+    const user = newMember("gold");
+    const agent = await newAgent();
+    await agent.requestToken(user, { actions: ["book_flight", "change_seat"], limits: BOOK.limits }, stack.memberAuthUrl); // Example Air: max-age 0
+    const booking = await confirmAndCall(agent, "book_flight", { flight_id: "EA100" });
+    const refreshed: string[] = [];
+    agent.onRefresh = (why) => refreshed.push(why);
+    // she stops letting the agent change seats, at her AS; the token still lists change_seat
+    stack.authControls.member.setPermissions(agent.grantId!, { actions: ["book_flight"] });
+    const e = await refusal(() => agent.call("change_seat", { booking_id: booking.id, seat: "2A" }));
+    assert.equal(e.body.reason, "action_not_allowed");
+    assert.equal(e.body.checked_against, "grant_status");
+    assert.equal(e.body.token_out_of_date, true);
+    assert.match(e.body.detail, /no longer allows change_seat \(grant status; the token's copy is out of date\)/);
+    assert.equal(refreshed.length, 1); // the agent refreshed: its copy now matches
+    assert.deepEqual(agent.details!.actions, ["book_flight"]);
+    // she adds it back: it works without a new consent, though the agent's newest token doesn't list it
+    stack.authControls.member.setPermissions(agent.grantId!, { actions: ["book_flight", "change_seat"] });
+    assert.equal((await agent.call("change_seat", { booking_id: booking.id, seat: "2A" })).seat, "2A");
+    // she lowers her daily limit from $500 to $300: the refusal reports the limit as it is now
+    stack.authControls.member.setPermissions(agent.grantId!, { limits: { book_flight: { amount: 300, currency: "USD", per: "day" } } });
+    const o = await refusal(() => agent.call("book_flight", { flight_id: "EA210" }));
+    assert.equal(o.body.reason, "over_limit");
+    assert.equal(o.body.limit!.amount, 300);
+    assert.equal(o.body.checked_against, "grant_status");
+    assert.equal(o.body.token_out_of_date, true);
+    assert.equal(agent.details!.limits!.book_flight.amount, 300);
+    // reads read nothing from the grant
+    assert.equal(await attempt(() => agent.call("search_flights", { from: "SFO", to: "JFK" })), "ok");
+  });
+
+  test("§7 (2): an answer about the grant is reused for at most the AS's max-age (60 s at Acme ID); then the site asks again; no answer is grant_status_unavailable", async () => {
+    const agent = await newAgent();
+    await agent.requestToken(newUser(), BOOK, stack.authUrl); // Acme ID: agent_policy_grant_max_age 60
+    const gw = stack.site.gateway;
+    const meta = await (await fetch(`${stack.authUrl}/.well-known/oauth-authorization-server`)).json();
+    assert.equal(meta.agent_policy_grant_max_age, 60);
+    assert.equal((await (await fetch(`${stack.memberAuthUrl}/.well-known/oauth-authorization-server`)).json()).agent_policy_grant_max_age, 0);
+    try {
+      const asks = gw.grantStatusAsks;
+      const big = { flight_id: "EA200" }; // $1,250, over her $500 a day
+      // a token issued less than 60 s ago is itself a fresh answer: no grant status call
+      let r = await refusal(() => agent.call("book_flight", big));
+      assert.equal(r.body.reason, "over_limit");
+      assert.equal(r.body.checked_against, "token");
+      assert.equal(gw.grantStatusAsks, asks);
+      // 61 s later the token's copy is stale: the site asks grant status once, and reuses the answer
+      tokenClock.advance(61_000);
+      r = await refusal(() => agent.call("book_flight", big));
+      assert.equal(r.body.checked_against, "grant_status");
+      assert.equal(gw.grantStatusAsks, asks + 1);
+      await refusal(() => agent.call("book_flight", big));
+      assert.equal(gw.grantStatusAsks, asks + 1);
+      // she raises her limit to $2,000: within the max-age the kept answer still decides (the bound v8 states)
+      stack.authControls.acme.setPermissions(agent.grantId!, { limits: { book_flight: { amount: 2000, currency: "USD", per: "day" } } });
+      assert.equal((await refusal(() => agent.call("book_flight", big))).body.reason, "over_limit");
+      // once it is older than 60 s, the site asks again and her new limit applies
+      tokenClock.advance(61_000);
+      const card = await refusal(() => agent.call("book_flight", big));
+      assert.equal(card.body.reason, "needs_confirmation");
+      assert.equal(gw.grantStatusAsks, asks + 2);
+      await agent.cancelConfirmation(card.body.confirmation!.status_url);
+      // the AS is down and nothing fresh is kept: write and spend fail closed; reads still work
+      stack.authControls.acme.setGrantStatusDown(true);
+      tokenClock.advance(61_000);
+      const down = await refusal(() => agent.call("book_flight", big));
+      assert.equal(down.body.reason, "grant_status_unavailable");
+      assert.equal(down.body.retry_after, 5);
+      assert.equal(await attempt(() => agent.call("search_flights", { from: "SFO", to: "JFK" })), "ok");
+    } finally {
+      stack.authControls.acme.setGrantStatusDown(false);
+      tokenClock.reset();
+    }
+  });
+
+  test("§7 (2): event deliveries always ask grant status afresh, so a cached answer never delays stopping them", async () => {
+    const agent = await newAgent();
+    await agent.requestToken(newUser(), { ...BOOK, events: { "flight.gate_change": {} } }, stack.authUrl);
+    await refusal(() => agent.call("book_flight", { flight_id: "EA200" })); // the gateway now has the grant
+    const g = stack.site.grants.get(agent.grantId!)!;
+    assert.equal((await stack.site.gateway.grantActive(g)).active, true);
+    // revoked at Acme ID (RFC 7009), seconds after an active answer that calls may keep for 60 s
+    await fetch(`${stack.authUrl}/oauth/revoke`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: agent.token! }) });
+    assert.equal((await stack.site.gateway.grantActive(g)).active, false);
+    const r = await stack.site.publish(g.sub, "flight.gate_change", { summary: "gate B12" });
+    assert.deepEqual(r.sent, []);
+    // and calls see it at once too, through introspection, whatever answer the site keeps
+    assert.equal(await attempt(() => agent.call("book_flight", { flight_id: "EA200" })), "agent_revoked");
+  });
+
+  test("§12.2 (3): a stock agents.txt says requests must be signed, in a top-level line a stock parser keeps as metadata", async () => {
+    const txt = await (await fetch(`${stack.siteUrl}/.well-known/agents.txt`)).text();
+    assert.match(txt, /^Agent-Policy-Signature: web-bot-auth; required=all$/m);
+    const json = (await (await fetch(`${stack.siteUrl}/.well-known/agents.json`)).json()) as AgentsJson;
+    assert.equal(json.metadata!["Agent-Policy-Signature"], "web-bot-auth; required=all");
+    const parsed = parseAgentsTxt(txt);
+    assert.deepEqual(signatureRequirement(parsed), { scheme: "web-bot-auth", required: "all" });
+    assert.ok(parsed.capabilities.every((c) => needsSignature(parsed, c)));
+    // read-only for unsigned clients: only capabilities with an Auth line need a signature
+    const ro = buildAgentsJson(buildPolicy("https://example-air.com", { unsigned: "read-only" }), stack.site.tools as ToolInfo[], { tokenEndpoint: "https://example-air.com/oauth/token" });
+    const roDoc = parseAgentsTxt(renderAgentsTxt(ro));
+    assert.deepEqual(signatureRequirement(roDoc), { scheme: "web-bot-auth", required: "auth" });
+    assert.deepEqual(roDoc.capabilities.filter((c) => needsSignature(roDoc, c)).map((c) => c.id), ["book-flight", "change-seat", "request-upgrade", "rebook", "cancel-booking"]);
+    // an agent that found the site through agents.txt reads it on the way in
+    const a = await newAgent({ connect: false });
+    assert.deepEqual((await a.discoverFromAgentsTxt(stack.siteUrl)).signature, { scheme: "web-bot-auth", required: "all" });
+    // and one that ignored it is told where the rules are
+    const res = await fetch(`${stack.siteUrl}/mcp`, { method: "POST", headers: MCP_HEADERS, body: JSON.stringify(rpc("tools/list", {})) });
+    assert.equal(res.status, 401);
+    assert.equal(((await res.json()) as any).agent_policy_refusal.policy, `${stack.siteUrl}/.well-known/agent-policy.json`);
+  });
+
+  test("§12.2 (5): two actions that map to one capability id can't be published; ids are otherwise lossless", () => {
+    const pol = buildPolicy("https://example-air.com");
+    pol.actions["book-flight"] = { effect: "read" };
+    assert.throws(() => buildAgentsJson(pol, [], { tokenEndpoint: "https://example-air.com/oauth/token" }), /book_flight and book-flight both map to agents.txt capability book-flight/);
+    const bad = buildPolicy("https://example-air.com");
+    bad.actions["Book.Flight"] = { effect: "read" };
+    assert.throws(() => buildAgentsJson(bad, [], { tokenEndpoint: "x" }), /has no agents.txt capability id/);
+  });
+
+  test("§5.5 (4): a cancelled card is withdrawn from the person's phone; an answer given anyway does nothing, even at a stock CIBA AS", async () => {
+    for (const supported of [true, false]) {
+      stack.authControls.acme.setCancelSupported(supported);
+      const agent = await newAgent();
+      await agent.requestToken(newUser(), BOOK, stack.authUrl);
+      let release!: () => void;
+      gate = new Promise((r) => (release = r));
+      withdrawals = [];
+      approvals = [];
+      try {
+        const card = await refusal(() => agent.call("book_flight", { flight_id: "EA100" }));
+        const out = await agent.cancelConfirmation(card.body.confirmation!.status_url);
+        assert.equal(out.body.status, "cancelled");
+        assert.equal(out.body.withdrawn, supported);
+        // the link fallback says so too
+        const page = await fetch(card.body.confirmation!.url);
+        assert.equal(page.status, 410);
+        assert.match(await page.text(), /cancelled by the agent/);
+        assert.equal(withdrawals.length, supported ? 1 : 0);
+        if (supported) assert.equal(withdrawals[0].binding_message, approvals[0].binding_message);
+      } finally {
+        release(); // the person taps "approve" on the card anyway (a stale screen, or a stock AS that kept it)
+        gate = Promise.resolve();
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      const after = await refusal(() => agent.call("book_flight", { flight_id: "EA100" }));
+      // the site never turns that tap into a proof: the next call starts a new confirmation
+      assert.equal(after.body.reason, "needs_confirmation");
+      await agent.cancelConfirmation(after.body.confirmation!.status_url);
+    }
+    stack.authControls.acme.setCancelSupported(true);
+  });
+
+  test("§3.2 (6): key directories the site has never fetched are capped in total (defaults.rate.new_directories), whatever Signature-Agent says", async () => {
+    const s = await startStack({ newDirectoryRate: "2/min" });
+    try {
+      const known = await newAgent({ s, connect: false });
+      assert.ok((await rawPost(known, rpc("tools/list", {}))).result); // new directory 1, fetched
+      const reasons: string[] = [];
+      for (const op of ["https://op-1.example-attacker.test", "https://op-2.example-attacker.test"]) {
+        const key = await generateAgentKey();
+        const a = new Agent(op, key);
+        await a.discover(s.siteUrl);
+        reasons.push(await attempt(() => rawPost(a, rpc("tools/list", {}))));
+      }
+      assert.deepEqual(reasons, ["invalid_signature", "rate_limited"]); // directory 2 fetched (and failed), 3 refused unfetched
+      assert.ok((await rawPost(known, rpc("tools/list", {}, 2))).result); // a directory it knows is not counted
+      const policy = await (await fetch(`${s.siteUrl}/.well-known/agent-policy.json`)).json();
+      assert.equal(policy.defaults.rate.new_directories, "10/min");
+    } finally {
+      await s.close();
+    }
   });
 });

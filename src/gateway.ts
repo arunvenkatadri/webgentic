@@ -9,14 +9,15 @@
 //                           the Agent-Policy-Confirmation / -Offer / -Accept headers when present, carry a
 //                           nonce, and last at most 60 s. 30 s of clock skew is allowed.
 //   (c) person   §3.3       verify the JWT locally against one of the trusted issuers (`aud` = MCP resource
-//                           URI). Read actions, limits and event choices from `authorization_details`, and
-//                           `membership` only from `members.issuer` (§10).
+//                           URI). Its `authorization_details` is a copy of the grant as of `iat` (§7), and
+//                           `membership` counts only from `members.issuer` (§10).
 //   (d) binding  §3.3       `act.sub` = Signature-Agent, `cnf.jkt` = signing keyid.
 //   (e) rate     §4.2       signed per agent key, with a person per (person, key).
 //   (f) revoked? §7         this site's own list first, then introspection at the AS. A grant revoked at
 //                           either is `agent_revoked` (in-band, from `permit`).
 // Key directories (§3.2) are cached for their max-age and fetched at most once a second per directory,
-// whatever the keyid or address; a key that revoked itself at this site (§7) is refused before any fetch.
+// whatever the keyid or address, and directories not fetched in the last day are capped in total
+// (`defaults.rate.new_directories`, v8); a key that revoked itself at this site (§7) is refused before any fetch.
 // Per JSON-RPC message (`guard`; refusals are MCP tool results or JSON-RPC errors -32040, SPEC §6):
 //   (g) permit   §4         lifecycle always passes; tools/call against `actions`, resources/read against
 //                           `resources`, the rest against `methods`; precedence §4.2: members §10, the
@@ -24,8 +25,10 @@
 //                           proof, or automatic within `auto_accept`) or confirmation proof (§5.3), before
 //                           limits (§4.3); then a new confirmation (§5) if one is needed. An offer's
 //                           confirmation lists every open offer from its event, and the person's pick on
-//                           the card is the approval (§11.4). An automatic acceptance is checked against
-//                           the person's rules as they are now (grant status, §7), not the token's copy.
+//                           the card is the approval (§11.4). Write and spend, and automatic acceptance,
+//                           use the person's permissions as they are now (v8, §7): the newest answer about
+//                           the grant still within the AS's `agent_policy_grant_max_age` (the token's copy,
+//                           or grant status, kept and reused), and that answer wins where they differ.
 import type { Request, Response, NextFunction } from "express";
 import { generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import { SignJWT, calculateJwkThumbprint, decodeJwt, jwtVerify, type JWK, type JWTVerifyGetKey } from "jose";
@@ -54,6 +57,7 @@ export type Reason =
   | "confirmation_mismatch"
   | "offer_invalid"
   | "auto_accept_not_allowed"
+  | "grant_status_unavailable"
   | "agent_revoked";
 
 const HTTP_STATUS: Partial<Record<Reason, number>> = {
@@ -103,11 +107,15 @@ export interface TrustedIssuer {
   keys: JWTVerifyGetKey;
   /** RFC 7662: is the token still active? (SPEC §7) */
   introspect: (token: string) => Promise<boolean>;
-  /** SPEC §7 grant status: is the grant still active? By grant_id, for event deliveries (§11.1). */
+  /** SPEC §7 grant status: is the grant still active, and what does it allow now? By grant_id. */
   grantStatus: (
     grantId: string,
     resource: string,
   ) => Promise<{ active: boolean; sub?: string; act?: { sub?: string }; cnf?: { jkt?: string }; authorization_details?: AgentPolicyDetails[] }>;
+  /** SPEC §7 (v8): the AS's `agent_policy_grant_max_age`: how long an answer about a grant may be relied on (≤ 60 s). */
+  grantMaxAgeS: () => Promise<number>;
+  /** SPEC §5.5 (v8): withdraw a card from the person's app; false if the AS can't (no cancel endpoint). */
+  cancelConfirmation?: (authReqId: string) => Promise<boolean>;
   /** RFC 7009: the site endpoint forwards revocations here (SPEC §7). */
   revoke: (token: string) => Promise<void>;
   /** SPEC §5.5: the site asks the person through their AS (CIBA). */
@@ -148,6 +156,18 @@ export interface GatewayOptions {
   directoryRefetchMs?: number;
   /** SPEC §3.2 (MAY): also limit, per IP address, how often a request may make the gateway fetch a key directory. Off by default. */
   directoryFetchRate?: string;
+  /** SPEC §3.2 (v8): override `defaults.rate.new_directories` (tests). */
+  newDirectoryRate?: string;
+}
+
+/** SPEC §7 (v8): the person's permissions, from one answer about the grant: the token's copy or a grant status answer. */
+export interface GrantAnswer {
+  source: "token" | "grant_status";
+  /** When the answer was given (the token's `iat`, or when grant status answered), on the token clock. */
+  at: number;
+  actions: string[];
+  limits: Record<string, Limit>;
+  events: Record<string, EventSubscription>;
 }
 
 export interface Principal {
@@ -160,6 +180,12 @@ export interface Principal {
   events: Record<string, EventSubscription>;
   /** Only from `members.issuer` (SPEC §10). */
   membership?: Membership;
+  /** The token's `iat` (ms, token clock): its copy of the grant is an answer given then (SPEC §7). */
+  iat: number;
+  /** The token's own copy of `actions`, `limits` and `events`, kept when the current answer replaces them. */
+  tokenCopy?: { actions: string[]; limits: Record<string, Limit>; events: Record<string, EventSubscription> };
+  /** SPEC §7 (v8): the answer about the grant this request was decided on. */
+  current?: GrantAnswer;
   /** Revoked at this site or at the AS (SPEC §7): `agent_revoked` for anything an anonymous agent couldn't do. */
   revoked?: "here" | "at the authorization server";
 }
@@ -254,6 +280,14 @@ export class Gateway {
   private directories = new Map<string, { keys: JWK[]; until: number }>();
   private directoryFetches = new Map<string, number[]>(); // ip -> fetch times (optional per-IP budget)
   private lastDirectoryFetch = new Map<string, number>(); // directory URL -> last fetch (SPEC §3.2)
+  /** SPEC §3.2 (v8): directories fetched successfully, and when; one not fetched in the last day counts as new. */
+  private knownDirectories = new Map<string, number>();
+  private newDirectoryFetches: number[] = [];
+  private newDirectoryRate;
+  /** SPEC §7 (v8): the newest grant status answer per grant, reused while it is fresh (the AS's max-age). */
+  private grantAnswers = new Map<string, GrantAnswer>();
+  /** How many times this gateway has asked grant status (tests). */
+  grantStatusAsks = 0;
   /** SPEC §7: keys that revoked themselves at this site, by keyid. Refused before any directory fetch. */
   readonly revokedKeys = new Set<string>();
   private directoryRate;
@@ -269,6 +303,7 @@ export class Gateway {
       with_principal: parseRate(opts.policy.defaults.rate.with_principal),
     };
     this.directoryRate = opts.directoryFetchRate ? parseRate(opts.directoryFetchRate) : undefined;
+    this.newDirectoryRate = parseRate(opts.newDirectoryRate ?? opts.policy.defaults.rate.new_directories);
     this.refetchMs = opts.directoryRefetchMs ?? DIRECTORY_REFETCH_MS;
     this.proofKey = generateKeyPairSync("ed25519");
     this.issuers = new Map(opts.issuers.map((i) => [i.issuer, i]));
@@ -313,7 +348,10 @@ export class Gateway {
     if (!signed) {
       if (hasToken) throw new Refusal("invalid_signature", "a request that carries a person's token must be signed (§3.2)");
       if (this.opts.policy.defaults.unsigned === "deny") {
-        throw new Refusal("invalid_signature", "unsigned requests are refused here (defaults.unsigned: deny); sign with Web Bot Auth");
+        // SPEC §6, §12.2 (v8): say where the rules are, for an agent that found this site through agents.txt.
+        throw new Refusal("invalid_signature", "unsigned requests are refused here (defaults.unsigned: deny); sign with Web Bot Auth", {
+          policy: new URL("/.well-known/agent-policy.json", this.opts.policy.site.origin).href,
+        });
       }
       caller = { signed: false, ip };
       this.checkRate(caller); // SPEC §4.2 step 1: per IP, before anything else
@@ -378,6 +416,20 @@ export class Gateway {
       if (last !== undefined && now - last < this.refetchMs) {
         throw limited(`${agentUri}'s key directory was fetched less than ${this.refetchMs / 1000} s ago and does not list this key; retry (§3.2)`, Math.max(1, Math.ceil((last + this.refetchMs - now) / 1000)));
       }
+      // SPEC §3.2 (v8): directories this site has not fetched in the last day are capped in total, whatever
+      // the address or Signature-Agent, so naming many made-up operators can't make it fetch without bound.
+      const known = this.knownDirectories.get(dirUrl);
+      const isNew = known === undefined || now - known > DAY_MS;
+      if (isNew) {
+        this.newDirectoryFetches = this.newDirectoryFetches.filter((t) => t > now - this.newDirectoryRate.windowMs);
+        if (this.newDirectoryFetches.length >= this.newDirectoryRate.count) {
+          throw limited(
+            `too many key directories this site has not seen before (defaults.rate.new_directories ${this.opts.newDirectoryRate ?? this.opts.policy.defaults.rate.new_directories}); retry (§3.2)`,
+            Math.max(1, Math.ceil((this.newDirectoryFetches[0] + this.newDirectoryRate.windowMs - now) / 1000)),
+          );
+        }
+        this.newDirectoryFetches.push(now);
+      }
       if (this.directoryRate) {
         const recent = (this.directoryFetches.get(ip) ?? []).filter((t) => t > now - this.directoryRate!.windowMs);
         if (recent.length >= this.directoryRate.count) {
@@ -389,6 +441,7 @@ export class Gateway {
       this.lastDirectoryFetch.set(dirUrl, now);
       const dir = await (this.opts.fetchDirectory ?? defaultFetchDirectory)(dirUrl);
       this.directories.set(dirUrl, { keys: dir.keys, until: now + DIRECTORY_MAX_AGE_MS });
+      this.knownDirectories.set(dirUrl, now);
       key = await find(dir.keys);
     }
     if (!key) throw new Error(`key ${keyid} is not in ${agentUri}'s key directory`);
@@ -478,6 +531,7 @@ export class Gateway {
       iss: iss.issuer,
       grantId,
       token,
+      iat: Number(claims.iat ?? 0) * 1000,
       actions: details.flatMap((d) => d.actions ?? []),
       limits: Object.assign({}, ...details.map((d) => d.limits ?? {})),
       events: Object.assign({}, ...details.map((d) => d.events ?? {})),
@@ -631,9 +685,17 @@ export class Gateway {
         members: { issuer: policy.members.issuer, program: policy.members.program },
       });
     }
-    // SPEC §4.2 step 5: the token limits write and spend only. Reads follow the anonymous rule.
+    // SPEC §7 (v8): write and spend are decided on the person's permissions as they are now: the newest
+    // fresh answer about the grant (the token's copy, or grant status). Reads read nothing from the grant.
+    if (rule.effect !== "read") await this.currentGrant(p, caller as Signed, caller.accept !== undefined);
+    // SPEC §4.2 step 5: the grant limits write and spend only. Reads follow the anonymous rule.
     if (rule.effect !== "read" && !p.actions.includes(name)) {
-      throw new Refusal("action_not_allowed", `the person's token does not allow ${name}`, { action: name, allowed: p.actions });
+      const stale = p.current?.source === "grant_status" && !!p.tokenCopy?.actions.includes(name);
+      throw new Refusal(
+        "action_not_allowed",
+        stale ? `the person no longer allows ${name} (grant status; the token's copy is out of date)` : `the person's token does not allow ${name}`,
+        { action: name, allowed: p.actions, checked_against: p.current?.source ?? "token", ...(stale ? { token_out_of_date: true } : {}) },
+      );
     }
     if (kind !== "tool") {
       if (caller.offer || caller.accept) throw new Refusal("offer_invalid", "offers apply to tool calls only", { action: name });
@@ -647,6 +709,10 @@ export class Gateway {
 
     // SPEC §4.2 step 7, §11.4: the offer, and how it was decided.
     if (caller.accept !== undefined && !caller.offer) throw new Refusal("offer_invalid", "Agent-Policy-Accept needs an Agent-Policy-Offer", { action: name });
+    // SPEC §11.4 (v8): one way of deciding per call, so the site's record of who decided is never ambiguous.
+    if (caller.accept !== undefined && caller.proof) {
+      throw new Refusal("offer_invalid", "send Agent-Policy-Accept: auto or a confirmation proof, not both; the proof was not used up", { action: name, offer_id: caller.offer });
+    }
     // Starting a card (an offer, no proof, not automatic): the offer sent only names the event; its own hold
     // and limits are checked with the event's other offers when the card is drawn (SPEC §11.4).
     const startsCard = !!caller.offer && caller.accept === undefined && !caller.proof;
@@ -723,28 +789,81 @@ export class Gateway {
    * agent puts the offer to the person). Returns the conditions that held (recorded with the acceptance).
    */
   private async checkAutoAccept(o: Offer, accept: string, p: Principal, c: Signed): Promise<Record<string, unknown>> {
-    const refuse = (why: string) =>
-      new Refusal("auto_accept_not_allowed", `offer ${o.offer_id}: ${why}`, { action: o.action, offer_id: o.offer_id, checked_against: "grant_status" });
+    const refuse = (why: string, stale = false) =>
+      new Refusal("auto_accept_not_allowed", `offer ${o.offer_id}: ${why}`, {
+        action: o.action,
+        offer_id: o.offer_id,
+        checked_against: p.current?.source ?? "grant_status",
+        ...(stale ? { token_out_of_date: true } : {}),
+      });
     if (accept !== "auto") throw refuse(`Agent-Policy-Accept must be "auto", not "${accept}"`);
-    const st = await this.issuers
-      .get(p.iss)!
-      .grantStatus(p.grantId, this.opts.policy.connect.mcp)
-      .catch(() => undefined);
-    if (!st?.active) throw refuse("the person's authorization server did not confirm the grant (grant status); put the offer to the person");
-    if (st.sub !== p.sub || st.act?.sub !== c.agent || st.cnf?.jkt !== c.jkt) throw refuse("grant status names a different person, agent or key");
-    const now = Object.assign({}, ...(st.authorization_details ?? []).filter((d) => d.type === "agent-policy").map((d) => d.events ?? {})) as Record<string, EventSubscription>;
-    const conditions = now[o.eventType]?.auto_accept?.[o.action];
+    const cur = p.current ?? (await this.currentGrant(p, c, true));
+    const conditions = cur.events[o.eventType]?.auto_accept?.[o.action];
     if (!conditions) {
-      const inToken = !!p.events[o.eventType]?.auto_accept?.[o.action];
+      const inToken = cur.source === "grant_status" && !!p.tokenCopy?.events[o.eventType]?.auto_accept?.[o.action];
       throw refuse(
         inToken
           ? `the person has turned off auto_accept for ${o.action} on ${o.eventType} (grant status; the token's copy is out of date); put the offer to the person`
           : `the person has no auto_accept for ${o.action} on ${o.eventType}; put the offer to the person`,
+        inToken,
       );
     }
     const why = autoAcceptFailures(conditions, o);
-    if (why.length) throw refuse(why.join("; "));
+    if (why.length) {
+      const tokenRule = p.tokenCopy?.events[o.eventType]?.auto_accept?.[o.action];
+      throw refuse(why.join("; "), cur.source === "grant_status" && JSON.stringify(tokenRule) !== JSON.stringify(conditions));
+    }
     return conditions;
+  }
+
+  // --- SPEC §7 (v8) the person's permissions as they are now ---------------------------------------
+
+  /**
+   * SPEC §7 (v8): the grant decides; a token carries a copy of it as of its `iat`. A write or spend is
+   * checked against the newest answer about the grant that is still fresh (no older than the AS's
+   * `agent_policy_grant_max_age`, at most 60 s): the token's own copy, or a grant status answer this site
+   * keeps. If neither is fresh, the site asks grant status now and keeps the answer. Where the answer
+   * differs from the token's copy, the answer wins, in both directions. Grant status that can't be had is
+   * `grant_status_unavailable` (or, for an automatic acceptance, `auto_accept_not_allowed`: the offer goes
+   * to the person); an inactive grant is `agent_revoked`. The answer replaces the token's
+   * `actions`, `limits` and `events` on `p` for the rest of this request.
+   */
+  private async currentGrant(p: Principal, c: Signed, auto: boolean): Promise<GrantAnswer> {
+    if (p.current) return p.current;
+    const iss = this.issuers.get(p.iss)!;
+    const maxAgeMs = (await iss.grantMaxAgeS().catch(() => 0)) * 1000;
+    const now = tokenClock.now();
+    const fromToken: GrantAnswer = { source: "token", at: p.iat, actions: p.actions, limits: p.limits, events: p.events };
+    const kept = this.grantAnswers.get(p.grantId);
+    let answer = [fromToken, kept]
+      .filter((a): a is GrantAnswer => !!a && now - a.at >= 0 && now - a.at < maxAgeMs)
+      .sort((a, b) => b.at - a.at)[0];
+    if (!answer) {
+      const unavailable = (why: string) =>
+        auto
+          ? new Refusal("auto_accept_not_allowed", `${why}; put the offer to the person`, { checked_against: "grant_status" })
+          : new Refusal("grant_status_unavailable", `${why}; try again shortly`, { checked_against: "grant_status", retry_after: 5 });
+      let st: Awaited<ReturnType<TrustedIssuer["grantStatus"]>>;
+      try {
+        this.grantStatusAsks++;
+        st = await iss.grantStatus(p.grantId, this.opts.policy.connect.mcp);
+      } catch {
+        throw unavailable("the person's authorization server did not answer grant status, and this site has no fresh answer about the grant");
+      }
+      if (!st.active) {
+        p.revoked = "at the authorization server";
+        throw new Refusal("agent_revoked", "the person's grant to this agent is not active (grant status)", { grant_id: p.grantId });
+      }
+      if (st.sub !== p.sub || st.act?.sub !== c.agent || st.cnf?.jkt !== c.jkt) throw new Refusal("agent_revoked", "grant status names a different person, agent or key", { grant_id: p.grantId });
+      answer = { source: "grant_status", at: now, ...detailsOf(st.authorization_details) };
+      this.grantAnswers.set(p.grantId, answer);
+    }
+    p.tokenCopy = { actions: p.actions, limits: p.limits, events: p.events };
+    p.actions = answer.actions;
+    p.limits = answer.limits;
+    p.events = answer.events;
+    p.current = answer;
+    return answer;
   }
 
   // --- SPEC §4.3 limits -------------------------------------------------------------------------
@@ -799,7 +918,14 @@ export class Gateway {
       "over_limit",
       `${amount} ${currency} is over the ${exceeded.map((e) => `${e.source} of ${e.limit.amount} ${currency} per ${e.limit.per}`).join(" and the ")}` +
         (t.limit.per === "day" ? ` (${t.remaining} left today)` : ""),
-      { action, amount, limit: { amount: t.limit.amount, currency, per: t.limit.per, remaining: t.remaining } },
+      {
+        action,
+        amount,
+        limit: { amount: t.limit.amount, currency, per: t.limit.per, remaining: t.remaining },
+        ...(p.current ? { checked_against: p.current.source } : {}),
+        // SPEC §7 (v8): the person changed this limit at their AS since the token was issued.
+        ...(p.current?.source === "grant_status" && JSON.stringify(p.tokenCopy?.limits[action]) !== JSON.stringify(p.limits[action]) ? { token_out_of_date: true } : {}),
+      },
     );
   }
 
@@ -987,6 +1113,11 @@ export class Gateway {
     } else if (c.status === "denied") this.reservations.delete(c.id);
   }
 
+  /** SPEC §5.5 (v8): the site's own record of a confirmation, for its link page. */
+  confirmationState(id: string) {
+    return this.confirmations.get(id)?.status;
+  }
+
   /** Test hook: let a pending confirmation run out. */
   expireConfirmation(id: string) {
     const c = this.confirmations.get(id);
@@ -1082,11 +1213,15 @@ export class Gateway {
           res.status(409).json({ id: c.id, status: c.used ? "used" : c.status, error: "not_open" });
           return;
         }
+        const wasPending = c.status === "pending";
         c.status = "cancelled";
         c.proof = undefined;
         this.reservations.delete(c.id);
         for (const [k, id] of this.openConfirmation) if (id === c.id) this.openConfirmation.delete(k);
-        res.json({ id: c.id, status: c.status });
+        // SPEC §5.5 (v8): withdraw the card from the person's app. Whatever the AS says (or if it can't),
+        // the confirmation stays cancelled here: an approval that arrives later is never turned into a proof.
+        const withdrawn = wasPending ? await (this.issuers.get(c.iss)?.cancelConfirmation?.(c.authReqId) ?? Promise.resolve(false)).catch(() => false) : false;
+        res.json({ id: c.id, status: c.status, withdrawn });
       } catch (err) {
         if (err instanceof Refusal) err.send(res);
         else res.status(500).json({ error: String(err) });
@@ -1108,8 +1243,10 @@ export class Gateway {
     if (!st.active) return { active: false, why: "the authorization server says the grant is not active" };
     if (st.sub !== g.sub || st.act?.sub !== g.agent || st.cnf?.jkt !== g.jkt) return { active: false, why: "the grant status names a different person, agent or key" };
     // SPEC §7: what the grant allows now (the person may have changed it at their AS since the last token).
-    const events = Object.assign({}, ...(st.authorization_details ?? []).filter((d) => d.type === "agent-policy").map((d) => d.events ?? {}));
-    return { active: true, events };
+    // Deliveries always ask afresh (v8); the answer is the newest this site has, so calls may reuse it.
+    const answer: GrantAnswer = { source: "grant_status", at: tokenClock.now(), ...detailsOf(st.authorization_details) };
+    this.grantAnswers.set(g.grantId, answer);
+    return { active: true, events: answer.events };
   }
 
   // --- SPEC §7 site revocation endpoint ---------------------------------------------------------------
@@ -1150,6 +1287,16 @@ export class Gateway {
       }
     };
   }
+}
+
+/** The `agent-policy` entries of `authorization_details`, merged. */
+function detailsOf(details: AgentPolicyDetails[] | undefined) {
+  const d = (details ?? []).filter((x) => x.type === "agent-policy");
+  return {
+    actions: d.flatMap((x) => x.actions ?? []),
+    limits: Object.assign({}, ...d.map((x) => x.limits ?? {})) as Record<string, Limit>,
+    events: Object.assign({}, ...d.map((x) => x.events ?? {})) as Record<string, EventSubscription>,
+  };
 }
 
 function asSignatureRefusal(err: unknown): Refusal {

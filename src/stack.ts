@@ -28,8 +28,8 @@ async function listen(): Promise<{ server: Server; url: string }> {
 }
 
 export interface StackOptions
-  extends Partial<Pick<AuthServerOptions, "consent" | "approve" | "rotateRefreshTokens">>,
-    Pick<SiteOptions, "unsigned" | "retryBaseMs" | "onDeliveryAttempt" | "directoryFetchRate" | "directoryRefetchMs"> {}
+  extends Partial<Pick<AuthServerOptions, "consent" | "approve" | "rotateRefreshTokens" | "withdraw">>,
+    Pick<SiteOptions, "unsigned" | "retryBaseMs" | "onDeliveryAttempt" | "directoryFetchRate" | "directoryRefetchMs" | "newDirectoryRate"> {}
 
 export async function startStack(opts: StackOptions = {}) {
   const as = await listen();
@@ -40,9 +40,11 @@ export async function startStack(opts: StackOptions = {}) {
   const consent = opts.consent ?? true;
   // SPEC §9: the site's client_id is an http loopback URL here, so both ASes are in local-development mode.
   const local = { allowLoopbackHttpClientIds: true, rotateRefreshTokens: opts.rotateRefreshTokens };
-  const acmeAuth = await createAuthServer({ issuer: as.url, name: "Acme ID", consent, approve, members: ACME_CLAIMS, program: "Example Air Miles", ...local });
+  const acmeAuth = await createAuthServer({ issuer: as.url, name: "Acme ID", consent, approve, withdraw: opts.withdraw, members: ACME_CLAIMS, program: "Example Air Miles", grantMaxAgeS: 60, ...local });
   const acme = express().use(acmeAuth);
-  const memberAuth = await createAuthServer({ issuer: site.url, name: "Example Air", consent, approve, members: MEMBERS, program: "Example Air Miles", ...local });
+  // SPEC §7 (v8): Example Air's own sign-in is on the site, so the site reads the grant as it is now (max-age
+  // 0); Acme ID lets sites rely on an answer for 60 s.
+  const memberAuth = await createAuthServer({ issuer: site.url, name: "Example Air", consent, approve, withdraw: opts.withdraw, members: MEMBERS, program: "Example Air Miles", grantMaxAgeS: 0, ...local });
 
   const operatorKeys: JWK[] = [];
   const op = createOperatorApp(OPERATOR_ORIGIN, () => operatorKeys);
@@ -58,6 +60,7 @@ export async function startStack(opts: StackOptions = {}) {
     onDeliveryAttempt: opts.onDeliveryAttempt,
     directoryFetchRate: opts.directoryFetchRate,
     directoryRefetchMs: opts.directoryRefetchMs,
+    newDirectoryRate: opts.newDirectoryRate,
   });
 
   as.server.on("request", acme);

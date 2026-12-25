@@ -23,9 +23,14 @@
 // - POST /oauth/grant-status : SPEC §7 grant status: is this grant still active, and what does it allow now?
 //                            Asked by grant_id, not by token. Only for grants whose resource is on the
 //                            client's origin.
+//                            Its RFC 8414 metadata says how long a site may rely on an answer
+//                            (`agent_policy_grant_max_age`, SPEC §7: at most 60 s; 0 for the site's own AS).
 // - POST /bc-authorize, POST /bc-authorize/:id : a CIBA-shaped back channel (SPEC §5.5). `approve` stands in
 //                            for the person's app drawing the card and the passkey tap. A card with
 //                            `choices` (an event's offers, SPEC §11.4) is answered with the chosen offer_id.
+// - POST /bc-cancel        : SPEC §5.5 (v8): the site withdraws a card the agent cancelled. The person's app
+//                            removes it (`withdraw` stands in for that), and a later answer is ignored: the
+//                            request stays `cancelled`.
 // - GET  /jwks.json        : the AS signing key.
 import express from "express";
 import { randomUUID, createHash } from "node:crypto";
@@ -111,15 +116,28 @@ export interface AuthServerOptions {
   allowLoopbackHttpClientIds?: boolean;
   /** SPEC §3.4: rotate the refresh token on each refresh (allowed, not required, for key-bound ones). */
   rotateRefreshTokens?: boolean;
+  /**
+   * SPEC §7 (v8): `agent_policy_grant_max_age` in the metadata: how long a site may rely on an answer about a
+   * grant (a grant status answer, or a token's copy from its `iat`). 0 to 60 seconds; default 60.
+   */
+  grantMaxAgeS?: number;
+  /** SPEC §5.5 (v8): stand-in for the person's app removing a card the site withdrew. */
+  withdraw?: (req: ConfirmRequest, from: string) => void;
 }
 
 /** Test and demo hooks: what the person can change at their AS without a new consent (SPEC §7, §11.1). */
 export interface AuthServerControls {
   /** The person changes which event types this grant receives (the grant's inbox stays the same). */
   setEvents(grantId: string, events: Record<string, Omit<EventSubscription, "inbox">>): void;
+  /** SPEC §7 (v8): the person changes what the agent may do, or their limits, at their AS. */
+  setPermissions(grantId: string, change: { actions?: string[]; limits?: AgentPolicyDetails["limits"] }): void;
+  /** Test hook: grant status answers 503 (the AS is down). */
+  setGrantStatusDown(down: boolean): void;
+  /** Test hook: behave like a stock CIBA AS with no cancel endpoint (SPEC §5.5). */
+  setCancelSupported(supported: boolean): void;
 }
 
-type ConfirmStatus = "pending" | "approved" | "denied";
+type ConfirmStatus = "pending" | "approved" | "denied" | "cancelled";
 
 interface Grant {
   id: string;
@@ -149,6 +167,9 @@ export async function createAuthServer(opts: AuthServerOptions) {
   const revokedTokens = new Set<string>(); // jti
   const seenJtis = new Map<string, number>(); // DPoP proofs and client assertions: jti -> expiry
   const doFetch = opts.fetch ?? fetch;
+  const grantMaxAgeS = Math.min(60, Math.max(0, opts.grantMaxAgeS ?? 60));
+  let grantStatusDown = false;
+  let cancelSupported = true;
 
   const once = (jti: string | undefined, ttlS: number) => {
     const now = Date.now();
@@ -216,7 +237,9 @@ export async function createAuthServer(opts: AuthServerOptions) {
       revocation_endpoint: `${opts.issuer}/oauth/revoke`,
       introspection_endpoint: `${opts.issuer}/oauth/introspect`,
       agent_policy_grant_status_endpoint: `${opts.issuer}/oauth/grant-status`, // SPEC §7
+      agent_policy_grant_max_age: grantMaxAgeS, // SPEC §7 (v8)
       backchannel_authentication_endpoint: `${opts.issuer}/bc-authorize`,
+      ...(cancelSupported ? { agent_policy_backchannel_cancel_endpoint: `${opts.issuer}/bc-cancel` } : {}), // SPEC §5.5 (v8)
       jwks_uri: `${opts.issuer}/jwks.json`,
       authorization_details_types_supported: ["agent-policy", "agent-policy-confirmation"],
       grant_types_supported: ["refresh_token", "urn:openid:params:grant-type:ciba"],
@@ -360,6 +383,10 @@ export async function createAuthServer(opts: AuthServerOptions) {
   // revoked, or another resource's grant: { active: false } and nothing else. The answer carries what the
   // grant allows now (SPEC §7: the site uses it, not the copy in an old token).
   app.post("/oauth/grant-status", async (req, res) => {
+    if (grantStatusDown) {
+      res.status(503).json({ error: "temporarily_unavailable" });
+      return;
+    }
     const client = await authenticateClient(req.body);
     if (!client) return void invalidClient(res);
     const g = grants.get(String(req.body?.grant_id ?? ""));
@@ -382,13 +409,16 @@ export async function createAuthServer(opts: AuthServerOptions) {
     const choices = body.authorization_details?.[0]?.display?.choices;
     opts.approve(body, opts.name).then(
       (answer) => {
+        if (entry.status === "cancelled") return; // SPEC §5.5: withdrawn; a late answer does nothing
         // SPEC §11.4: on a card with choices, picking one is the approval.
         const choice = typeof answer === "string" ? answer : answer && choices?.length === 1 ? choices[0].offer_id : undefined;
         if (choices?.length && !choices.some((ch) => ch.offer_id === choice)) entry.status = "denied";
         else entry.status = answer ? "approved" : "denied";
         if (entry.status === "approved" && choice) entry.choice = choice;
       },
-      () => (entry.status = "denied"),
+      () => {
+        if (entry.status === "pending") entry.status = "denied";
+      },
     );
     res.json({ auth_req_id: id, expires_in: 120 });
   });
@@ -404,12 +434,45 @@ export async function createAuthServer(opts: AuthServerOptions) {
     res.json({ status: entry.status, sub: entry.req.login_hint, ...(entry.choice ? { offer_id: entry.choice } : {}) });
   });
 
+  // SPEC §5.5 (v8): the site withdraws a card (the agent cancelled its confirmation). Only the client that
+  // asked may. A pending card leaves the person's app; from then on its status is `cancelled` and an answer
+  // the person gives anyway (a stale screen) does nothing. A card already answered stays answered: the
+  // site, which keeps its own record, has the last word.
+  app.post("/bc-cancel", async (req, res) => {
+    if (!cancelSupported) {
+      res.status(404).end();
+      return;
+    }
+    const client = await authenticateClient(req.body);
+    if (!client) return void invalidClient(res);
+    const entry = confirmations.get(String(req.body?.auth_req_id ?? ""));
+    if (!entry || entry.req.client_id !== client) {
+      res.status(404).json({ error: "unknown_auth_req_id" });
+      return;
+    }
+    if (entry.status === "pending") {
+      entry.status = "cancelled";
+      opts.withdraw?.(entry.req, opts.name);
+    }
+    res.json({ status: entry.status });
+  });
+
   const controls: AuthServerControls = {
     setEvents(grantId, events) {
       const g = grants.get(grantId)!;
       const inbox = Object.values(g.details[0].events ?? {})[0]?.inbox;
       if (!inbox) throw new Error("this grant has no inbox");
       g.details = g.details.map((d) => (d.type === "agent-policy" ? { ...d, events: Object.fromEntries(Object.entries(events).map(([t, e]) => [t, { inbox, ...e }])) } : d));
+    },
+    setPermissions(grantId, change) {
+      const g = grants.get(grantId)!;
+      g.details = g.details.map((d) => (d.type === "agent-policy" ? { ...d, ...(change.actions ? { actions: change.actions } : {}), ...(change.limits ? { limits: change.limits } : {}) } : d));
+    },
+    setGrantStatusDown(down) {
+      grantStatusDown = down;
+    },
+    setCancelSupported(supported) {
+      cancelSupported = supported;
     },
   };
   return Object.assign(app, { controls });

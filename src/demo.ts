@@ -1,7 +1,8 @@
 // npm run demo [-- --confirm=auto|prompt] [-- --consent=yes|no]
 //
-// An airline day with Agent Policy (agent-policy/0.8) at Example Air, printing each step:
-//   Alice, a gold Example Air Miles member, has her agent book a flight and change her seat with no prompt.
+// An airline day with Agent Policy (agent-policy/0.9) at Example Air, printing each step:
+//   Alice, a gold Example Air Miles member, has her agent book a flight and change her seat with no prompt,
+//   then stops letting it book at her AS (v8: the site checks what she allows now, not the token's copy).
 //   Example Air then reaches her agent at the private inbox it made for this grant: a cancellation whose
 //   offers go to her (she picks one on Example Air's card: one touch), a second one her own conditions let
 //   the agent accept alone, a diversion outside those conditions (back to her), a delay inside her old rule
@@ -10,7 +11,8 @@
 //   refuses to let the agent accept alone, and a free upgrade that arrives after her access token has
 //   expired (the site checks the grant, not the token; the agent refreshes with its key-bound refresh token
 //   and accepts). Carol is not a member, and her agent is
-//   refused an upgrade. Alice disconnects: the grant is revoked and the inbox closes, so the site stops.
+//   refused an upgrade; she cancels a seat change in chat and the card leaves her phone (v8). Alice
+//   disconnects: the grant is revoked and the inbox closes, so the site stops.
 //   A second agent finds the policy through the site's agents.txt; the compromised key revokes itself.
 import { createInterface } from "node:readline/promises";
 import { createHash } from "node:crypto";
@@ -78,12 +80,15 @@ async function ask(question: string, auto: boolean, autoText: string): Promise<b
 
 /** The person's phone: the AS pushes the site's card (SPEC §5.5). */
 let approvalsSeen = 0;
+/** Set for a scene where the card stays on the phone unanswered until this resolves (with the late answer). */
+let holdCard: Promise<boolean> | undefined;
 async function approve(req: ConfirmRequest, from: string): Promise<boolean | string> {
   approvalsSeen++;
   await new Promise((r) => setTimeout(r, 100)); // let the agent print the refusal first
   const d = req.authorization_details[0].display;
   person(`push from the ${from} app: "${req.binding_message}"${d.amount !== undefined ? `, ${d.amount} ${d.currency}` : ""}`);
   info(`${c.dim}   card: ${d.items.map((i) => `${i.label}: ${i.value}`).join(" · ")} · agent ${req.authorization_details[0].agent}${c.reset}`);
+  if (holdCard) return holdCard;
   if (d.choices) {
     // SPEC §11.4: the event's offers are choices on the card; picking one is the approval (one touch).
     d.choices.forEach((ch, i) => info(`${c.dim}     ${i + 1}. ${ch.summary} · ${ch.amount} ${ch.currency} · held until ${ch.hold_until.slice(11, 16)} UTC${c.reset}`));
@@ -134,6 +139,8 @@ async function main() {
   const stack = await startStack({
     consent,
     approve,
+    // SPEC §5.5 (v8): the AS takes a card the agent cancelled off the person's phone.
+    withdraw: (req, from) => person(`the card "${req.binding_message}" disappears from the ${from} app: cancelled by the agent, nothing to do`),
     retryBaseMs: 200,
     onDeliveryAttempt: (ev, attempt, status, next) =>
       site(`POST agent inbox ${ev.event_id} (${ev.type}), attempt ${attempt} → ${status}${next ? `; retry in ${next} ms` : ""}`),
@@ -179,9 +186,10 @@ async function main() {
     const excerpt = [...blocks[1].split("\n").filter((l) => l.startsWith("Agent-Policy")), ...blocks.find((b) => b.startsWith("Capability: book-flight"))!.split("\n"), ...blocks.find((b) => b.startsWith("Agent: *"))!.trim().split("\n")];
     for (const l of excerpt) info(`${c.dim}   ${l}${c.reset}`);
     info(`Agent-Policy: ${found.pointer} (same origin, so followed); the policy's connect.agents_txt links back`);
+    info(`Agent-Policy-Signature: every capability needs a ${found.signature?.scheme} signature (required=${found.signature?.required}); a stock parser keeps the line as metadata, as it keeps Agent-Policy`);
     await txtAgent.connect();
     const rec = await txtAgent.reconcileAgentsTxt();
-    ok(`same policy (${found.policy.spec}); agents.txt and agent-policy.json agree on every action (${rec.conflicts.length} conflicts). agents.txt has no signatures, delegation, confirmation, spending limits or events: those come from agent-policy.json, which wins`);
+    ok(`same policy (${found.policy.spec}); agents.txt and agent-policy.json agree on every action (${rec.conflicts.length} conflicts). agents.txt can say that requests are signed, but has no delegation, confirmation, spending limits or events: those come from agent-policy.json, which wins`);
     await txtAgent.close();
 
     step("Connect to MCP (one Web Bot Auth signature on every request)");
@@ -213,6 +221,7 @@ async function main() {
     });
     const ub = (await unsigned.json()) as any;
     console.log(`   ${c.red}✘ refused (HTTP ${unsigned.status}): ${c.bold}${ub.agent_policy_refusal.reason}${c.reset}${c.red} — ${ub.agent_policy_refusal.detail}${c.reset}`);
+    info(`policy: ${ub.agent_policy_refusal.policy} (where the rules are, for a client that read only agents.txt)`);
 
     step("search_flights SFO→JFK as a signed agent with no person (effect=read)");
     for (const f of await agent.call("search_flights", { from: "SFO", to: "JFK" })) info(`  ${f.id} ${f.date} ${f.departs} ${f.cabin.padEnd(8)} $${f.price}`);
@@ -299,6 +308,17 @@ async function main() {
     const seat = await agent.call("change_seat", { booking_id: booking.id, seat: "2A" });
     ok(`${seat.id} is now seat ${seat.seat}; Alice's phone did not buzz`);
 
+    step("Alice stops letting her agent book at Example Air (she will book herself). Her token, issued earlier, still lists book_flight");
+    person(`at her Example Air account: "don't book flights for me any more"`);
+    stack.authControls.member.setPermissions(agent.grantId!, { actions: ["change_seat", "rebook", "request_upgrade"] });
+    const refreshNotes: string[] = [];
+    agent.onRefresh = (why) => refreshNotes.push(why);
+    const e5 = await expectRefusal(() => agent.call("book_flight", { flight_id: "EA210" }));
+    agent.onRefresh = undefined;
+    info(`checked_against=${e5.body.checked_against} token_out_of_date=${e5.body.token_out_of_date}`);
+    for (const why of refreshNotes) info(`[agent] ${why}; its actions are now ${JSON.stringify(agent.details!.actions)}`);
+    info("Example Air is her AS, so it reads her grant as it is now (agent_policy_grant_max_age 0); at Acme ID a site may rely on an answer for up to 60 s");
+
     part("Example Air reaches Alice's agent first (events and offers)");
 
     step("A gate change, with an instruction injected into its summary");
@@ -355,7 +375,7 @@ async function main() {
     await agent.idle();
     agent.onRefresh = undefined;
     const ea108 = [...stack.site.gateway.offers.values()].find((o) => o.args.flight === "EA108")!;
-    info(`her old rule held for EA108 (same day, JFK, 1h30m later, free); the site asked her AS for her rules as they are now (grant status), not the token's copy, so it went to her (${approvalsSeen} card)`);
+    info(`her old rule held for EA108 (same day, JFK, 1h30m later, free); the site checked her rules as they are now (grant status; Example Air is her AS, so at once), not the token's copy, so it went to her (${approvalsSeen} card)`);
     siteRecord(ea108);
     now = await agent.readResource(`bookings://${booking.id}`);
 
@@ -419,6 +439,20 @@ async function main() {
     carol.confirmation = cs.proof;
     const cb = await carol.call("book_flight", { flight_id: "EA210" });
     ok(`booked ${cb.id}: ${cb.flight_id}, perks: ${JSON.stringify(cb.perks)} (Example Air pushed the card through Acme ID with CIBA)`);
+
+    step("Carol's agent asks to move her to seat 3C. Before she answers, she says in chat: \"leave my seat\". The agent cancels, and the card leaves her phone");
+    let lateTap!: (yes: boolean) => void;
+    holdCard = new Promise((r) => (lateTap = r));
+    const c2 = await expectRefusal(() => carol.call("change_seat", { booking_id: cb.id, seat: "3C" }));
+    await new Promise((r) => setTimeout(r, 150)); // the card reaches her phone
+    person(`in chat: "leave my seat, never mind"`);
+    const cancelled = await carol.cancelConfirmation(c2.body.confirmation!.status_url);
+    ok(`DELETE status_url → ${cancelled.body.status}, withdrawn=${cancelled.body.withdrawn} (Example Air called Acme ID's agent_policy_backchannel_cancel_endpoint)`);
+    lateTap(true); // a tap on a stale screen, had the card stayed
+    holdCard = undefined;
+    await new Promise((r) => setTimeout(r, 30));
+    const after = await carol.waitForConfirmation(c2.body.confirmation!.status_url);
+    info(`a late "approve" on a stale screen does nothing: status is still ${after.status}, no proof; her seat is ${(await carol.readResource(`bookings://${cb.id}`)).seat}`);
 
     step("Carol's agent asks for an upgrade");
     await expectRefusal(() => carol.call("request_upgrade", { booking_id: cb.id }));

@@ -23,7 +23,7 @@ import { ACCEPT_HEADER, CONFIRMATION_HEADER, OFFER_HEADER, OPTIONAL_COMPONENTS, 
 import { verifyEvent, type EventOffer, type SiteEvent } from "./events.ts";
 import { tokenClock } from "./clock.ts";
 import type { InboxHandler, Inboxes } from "./operator.ts";
-import { AGENTS_TXT_PATH, parseAgentsTxt, policyPointer, reconcile, type AgentsJson, type ToolInfo } from "./agents-txt.ts";
+import { AGENTS_TXT_PATH, parseAgentsTxt, policyPointer, reconcile, signatureRequirement, type AgentsJson, type ToolInfo } from "./agents-txt.ts";
 
 /** What the agent asks the AS for: like `authorization_details`, but the agent fills in each `inbox`. */
 export interface GrantRequest {
@@ -215,7 +215,8 @@ export class Agent implements InboxHandler {
     if (!pointer) throw new Error(`${url} has no Agent-Policy pointer on its own origin`);
     this.agentsTxt = doc;
     await this.discover(origin, pointer);
-    return { doc, pointer, policy: this.policy! };
+    // SPEC §12.2 (v8): the file's own signature line, which a stock parser keeps as metadata.
+    return { doc, pointer, policy: this.policy!, signature: signatureRequirement(doc) };
   }
 
   /** SPEC §12: compare agents.txt with agent-policy.json and the MCP tools: what to use, and what disagrees. */
@@ -225,7 +226,7 @@ export class Agent implements InboxHandler {
   }
 
   async connect() {
-    this.client = new Client({ name: "demo-agent", version: "0.8.0" });
+    this.client = new Client({ name: "demo-agent", version: "0.9.0" });
     await this.client.connect(new StreamableHTTPClientTransport(new URL(this.policy!.connect.mcp), { fetch: this.signedFetch }));
     return this.client;
   }
@@ -263,7 +264,16 @@ export class Agent implements InboxHandler {
         return await once();
       }
     } catch (err) {
-      throw unwrap(err);
+      const e = unwrap(err);
+      // SPEC §7 (v8): the site decided on the person's permissions as they are now, and they differ from this
+      // token's copy: refresh, so the agent's own copy (and its next token) match. The call is not retried.
+      if (e instanceof PolicyRefused && e.body.token_out_of_date === true && (e.body.reason === "action_not_allowed" || e.body.reason === "over_limit") && this.refresh) {
+        await this.syncGrant().then(
+          () => this.onRefresh?.(`the site checked ${e.body.reason === "over_limit" ? "her limit" : "what she allows"} as it is now (grant status), not this token's copy; refreshed the token, which carries the change`),
+          () => {},
+        );
+      }
+      throw e;
     } finally {
       this.confirmation = undefined;
       this.offer = undefined;
@@ -292,11 +302,11 @@ export class Agent implements InboxHandler {
 
   /**
    * SPEC §5.2: DELETE status_url: the agent no longer needs the confirmation (it releases the spend it held,
-   * and any proof stops working).
+   * and any proof stops working). `withdrawn` (v8, §5.5): the card also left the person's app.
    */
   async cancelConfirmation(statusUrl: string) {
     const res = await this.signedFetch(statusUrl, { method: "DELETE" });
-    return { status: res.status, body: (await res.json()) as { id?: string; status: string; error?: string } };
+    return { status: res.status, body: (await res.json()) as { id?: string; status: string; error?: string; withdrawn?: boolean } };
   }
 
   /**
@@ -508,7 +518,7 @@ export class Agent implements InboxHandler {
         autoRefusal = err.body; // the gateway said no: put it to the person, as by default
         // Our copy of her rules said yes, the site's check of her current rules (grant status) said no: she
         // changed them at her AS. After telling her, refresh so our copy matches.
-        staleRules = this.localAutoCheck && whyNot[pick.offer_id].length === 0 && err.body.checked_against === "grant_status";
+        staleRules = err.body.token_out_of_date === true || (this.localAutoCheck && whyNot[pick.offer_id].length === 0 && err.body.checked_against === "grant_status");
         whyNot[pick.offer_id] = [err.body.detail];
       }
     }

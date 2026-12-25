@@ -60,6 +60,26 @@ export const AGENTS_JSON_PATH = "/.well-known/agents.json";
 export const POLICY_PATH = "/.well-known/agent-policy.json";
 /** SPEC §12: the top-level line (and `metadata` key) that points to agent-policy.json. */
 export const POINTER = "Agent-Policy";
+/**
+ * SPEC §12.2 (v8): the top-level line that says requests must be signed. agents.txt has no `Auth` value for
+ * HTTP message signatures, and a stock parser keeps an unknown top-level line as metadata, so this is how a
+ * stock file says it: `Agent-Policy-Signature: web-bot-auth; required=all` (every capability) or
+ * `required=auth` (only capabilities with an `Auth` line, i.e. requests that carry the person's token).
+ */
+export const SIGNATURE_LINE = "Agent-Policy-Signature";
+
+/** SPEC §12.2 (v8): what an agents.txt says about signing: the scheme, and which capabilities need it. */
+export function signatureRequirement(doc: AgentsJson): { scheme: string; required: "all" | "auth" } | undefined {
+  const v = doc.metadata?.[SIGNATURE_LINE];
+  const m = v ? /^\s*([a-z0-9-]+)\s*;\s*required=(all|auth)\s*$/.exec(v) : null;
+  return m ? { scheme: m[1], required: m[2] as "all" | "auth" } : undefined;
+}
+
+/** SPEC §12.2 (v8): does this capability need a signed request, by the file's own signature line? */
+export const needsSignature = (doc: AgentsJson, c: AgentsTxtCapability) => {
+  const r = signatureRequirement(doc);
+  return !!r && (r.required === "all" || (!!c.auth && c.auth.type !== "none"));
+};
 
 /** SPEC §12: an action's capability id: agents.txt ids are lowercase letters, digits and hyphens, so `_` is written `-`. */
 export const capabilityId = (action: string) => action.replace(/_/g, "-");
@@ -92,12 +112,21 @@ export function paramsFromSchema(schema: ToolInfo["inputSchema"]): AgentsTxtPara
  * SPEC §12: agents.json generated from the policy and the MCP server's tools. One capability per action:
  * `Endpoint` = `connect.mcp`, `Protocol: MCP`, `Method: POST` (streamable HTTP), `Param` from the tool's
  * input schema. Actions that need a person say `Auth: oauth2`, with the first authorization server's
- * token endpoint; agents.txt has no value for a signed request, so every capability's `Auth-Docs` is the
- * agent-policy.json URL. `Agent: *` carries `defaults.rate.anonymous`: an agent known only by its
+ * token endpoint; agents.txt has no `Auth` value for a signed request, so the top-level
+ * `Agent-Policy-Signature` line says it (v8), and every capability's `Auth-Docs` is the agent-policy.json
+ * URL. Two actions that map to one capability id are refused. `Agent: *` carries `defaults.rate.anonymous`: an agent known only by its
  * User-Agent is, at best, a signed agent with no person.
  */
 export function buildAgentsJson(policy: AgentPolicy, tools: ToolInfo[], opts: { tokenEndpoint: string }): AgentsJson {
   const policyUrl = new URL(POLICY_PATH, policy.site.origin).href;
+  // SPEC §12.2 (v8): two action names that map to one capability id can't both be described.
+  const seen = new Map<string, string>();
+  for (const a of Object.keys(policy.actions)) {
+    const id = capabilityId(a);
+    if (!/^[a-z0-9-]+$/.test(id)) throw new Error(`action ${a} has no agents.txt capability id (lowercase letters, digits, - and _ only)`);
+    if (seen.has(id)) throw new Error(`actions ${seen.get(id)} and ${a} both map to agents.txt capability ${id}`);
+    seen.set(id, a);
+  }
   return {
     specVersion: "1.0",
     site: { name: policy.site.name, url: policy.site.origin, description: `${policy.site.name}: flights, bookings and upgrades. What agents may do here, and how they prove who they act for, is in ${POINTER}.` },
@@ -115,7 +144,12 @@ export function buildAgentsJson(policy: AgentPolicy, tools: ToolInfo[], opts: { 
     }),
     access: { allow: [], disallow: [] },
     agents: { "*": { rateLimit: toAgentsTxtRate(policy.defaults.rate.anonymous) } },
-    metadata: { "Agents-JSON": new URL(AGENTS_JSON_PATH, policy.site.origin).href, [POINTER]: policyUrl },
+    metadata: {
+      "Agents-JSON": new URL(AGENTS_JSON_PATH, policy.site.origin).href,
+      [POINTER]: policyUrl,
+      // SPEC §12.2 (v8): `defaults.unsigned: deny` means every request is signed; `read-only`, only those with a token.
+      [SIGNATURE_LINE]: `web-bot-auth; required=${policy.defaults.unsigned === "deny" ? "all" : "auth"}`,
+    },
   };
 }
 

@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agent Policy v7: the flow</title>
+<title>Agent Policy v8: the flow</title>
 <style>
   body{margin:0 auto;max-width:960px;padding:16px;background:var(--background,#fff);color:var(--foreground,#171717);font-family:var(--font-sans,system-ui,sans-serif)}
   svg{width:100%;height:auto;display:block}
@@ -25,11 +25,11 @@
   .legend span{display:inline-flex;align-items:center;gap:8px}
   .sw{width:22px;height:12px;border-radius:3px;background:var(--card,#fafafa);display:inline-block}
 </style></head><body>
-<h1 style="font-size:20px;margin:4px 0">Agent Policy (agent-policy/0.8): one booking, one cancellation</h1>
+<h1 style="font-size:20px;margin:4px 0">Agent Policy (agent-policy/0.9): one booking, one cancellation</h1>
 <p style="font-size:13px;color:var(--muted-foreground,#666);margin:0 0 12px">Steps 1–10: a gold member's agent books with the person's approval.
 Steps 11–16: the site sends a cancellation to the private inbox for this grant; the offers go to the person on one card, and picking one is the approval.
 See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README.md">README.md</a>.</p>
-<svg viewBox="0 0 900 1230" xmlns="http://www.w3.org/2000/svg">
+<svg viewBox="0 0 900 1270" xmlns="http://www.w3.org/2000/svg">
   <defs>
     <marker id="h"  viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="var(--foreground,#171717)"/></marker>
     <marker id="hb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="var(--chart-1,#2563eb)"/></marker>
@@ -82,7 +82,7 @@ See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README
   <text class="ct" x="572" y="251">✓ signature is agent X</text>
   <text class="ct" x="572" y="268">✓ token valid, for this site</text>
   <text class="ct" x="572" y="285">✓ token bound to X's key</text>
-  <text class="ct" x="572" y="302">✓ $420 ≤ $500 limit</text>
+  <text class="ct" x="572" y="302">✓ $420 ≤ her limit, as it is now</text>
 
   <!-- 5 needs confirmation -->
   <circle class="n" cx="22" cy="336" r="10"/><text class="nt" x="22" y="340">5</text>
@@ -163,13 +163,14 @@ See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README
   <text class="l" x="728" y="1026">run rebook</text>
   <text class="hs" x="728" y="1050">site records: the person decided</text>
   <!-- other paths -->
-  <rect class="chk" x="40" y="1084" width="850" height="136" rx="8"/>
+  <rect class="chk" x="40" y="1084" width="850" height="176" rx="8"/>
   <text class="ct" x="54" y="1104">Days later, after her token has expired: the site checks the grant (grant status, as a registered client); an offer still arrives, and the agent refreshes (key-bound, DPoP) to act on it.</text>
   <text class="ct" x="54" y="1124">Next time, inside her rule (same day, same airport, ≤ 2 h later, free): the agent sends Agent-Policy-Accept: auto, no card;</text>
-  <text class="ct" x="54" y="1142">the gateway asks her AS for her rule as it is now (grant status, not her token's copy), checks it against the offer's facts, and records that her rule decided.</text>
+  <text class="ct" x="54" y="1142">the gateway checks her rule as it is now (grant status, or her token's copy only while it is fresh), against the offer's facts, and records that her rule decided.</text>
   <text class="ct" x="54" y="1162">A paid offer (an upgrade for $150) is never accepted automatically: auto_accept_not_allowed, so it goes to the person.</text>
-  <text class="ct" x="54" y="1182">She turns that rule off at her AS: the next offer inside it is refused automatically (auto_accept_not_allowed) and goes to her card.</text>
-  <text class="ct" x="54" y="1202">She disconnects: the grant is revoked and the inbox closed. The site checks the grant and stops; a closed inbox answers 410 Gone.</text>
+  <text class="ct" x="54" y="1182">She turns that rule off, or stops the agent booking, at her AS: it takes effect within her AS's max-age (≤ 60 s; at once here, where the site is her AS).</text>
+  <text class="ct" x="54" y="1222">The agent cancels a card she hasn't answered: the site has her AS withdraw it from her phone, and a late tap does nothing.</text>
+  <text class="ct" x="54" y="1242">She disconnects: the grant is revoked and the inbox closed. The site checks the grant and stops; a closed inbox answers 410 Gone.</text>
 </svg>
 <div class="legend">
   <span><i class="sw" style="border:2.5px solid var(--chart-1,#2563eb)"></i>what we're building</span>

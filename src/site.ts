@@ -96,6 +96,8 @@ export interface SiteOptions {
   directoryFetchRate?: string;
   /** SPEC §3.2: the least time between two fetches of one key directory (default 1000 ms). */
   directoryRefetchMs?: number;
+  /** SPEC §3.2 (v8): override `defaults.rate.new_directories`. */
+  newDirectoryRate?: string;
 }
 
 /** The path of the site's Client ID Metadata Document: its client_id at every AS (SPEC §5.5, §7). */
@@ -132,12 +134,30 @@ async function makeClient(clientId: string): Promise<{ post: ClientPost; jwk: JW
  * call but revocation is authenticated as the site's registered client (SPEC §5.5, §7).
  */
 function trustedIssuer(issuer: string, post: ClientPost): TrustedIssuer {
+  let metadata: Promise<Record<string, unknown>> | undefined;
+  const meta = () => (metadata ??= fetch(`${issuer}/.well-known/oauth-authorization-server`).then((r) => r.json() as Promise<Record<string, unknown>>));
   return {
     issuer,
     keys: createRemoteJWKSet(new URL(`${issuer}/jwks.json`)),
     introspect: async (token) => (await post(issuer, "/oauth/introspect", { token })).active === true,
     // SPEC §7 grant status, by grant_id: still answers after the grant's tokens have expired.
-    grantStatus: async (grantId, resource) => post(issuer, "/oauth/grant-status", { grant_id: grantId, resource }),
+    grantStatus: async (grantId, resource) => {
+      const r = await post(issuer, "/oauth/grant-status", { grant_id: grantId, resource });
+      if (typeof r?.active !== "boolean") throw new Error(`grant status: ${r?.error ?? "no answer"}`);
+      return r;
+    },
+    // SPEC §7 (v8): how long an answer about a grant may be relied on (at most 60 s; 60 if not given).
+    grantMaxAgeS: async () => {
+      const v = (await meta()).agent_policy_grant_max_age;
+      return Math.min(60, Math.max(0, typeof v === "number" ? v : 60));
+    },
+    // SPEC §5.5 (v8): withdraw the card from the person's app. False if the AS has no cancel endpoint.
+    cancelConfirmation: async (authReqId) => {
+      const endpoint = (await fetch(`${issuer}/.well-known/oauth-authorization-server`).then((r) => r.json() as Promise<Record<string, unknown>>)).agent_policy_backchannel_cancel_endpoint;
+      if (typeof endpoint !== "string") return false;
+      const r = await post(issuer, new URL(endpoint).pathname, { auth_req_id: authReqId }).catch(() => undefined);
+      return r?.status === "cancelled";
+    },
     revoke: async (token) => {
       await fetch(`${issuer}/oauth/revoke`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token }) });
     },
@@ -174,6 +194,7 @@ export async function createSite(opts: SiteOptions) {
     issuers: [opts.origin, ...opts.externalIssuers].map((i) => trustedIssuer(i, client.post)),
     directoryFetchRate: opts.directoryFetchRate,
     directoryRefetchMs: opts.directoryRefetchMs,
+    newDirectoryRate: opts.newDirectoryRate,
     clientId,
     quote,
     convert,
@@ -378,7 +399,12 @@ export async function createSite(opts: SiteOptions) {
     res.type("text").send("Example Air agent terms: demo only.");
   });
   // SPEC §5.5 link fallback: the person must sign in on this page. Sign-in is not built in the demo.
-  app.get("/approve/:id", (_req, res) => {
+  app.get("/approve/:id", (req, res) => {
+    // SPEC §5.5 (v8): a cancelled confirmation's page says so; nothing on it can approve.
+    if (gateway.confirmationState(String(req.params.id)) === "cancelled") {
+      res.status(410).type("text").send("This request was cancelled by the agent. There is nothing to approve.");
+      return;
+    }
     res.status(401).type("text").send("Sign in with Example Air (or your own account provider) to review this request. Not implemented in the demo.");
   });
   app.post("/agent-policy/revoke", gateway.revokeHandler());

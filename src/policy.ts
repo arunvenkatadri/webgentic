@@ -34,7 +34,7 @@ export interface Rule {
 }
 
 export interface AgentPolicy {
-  spec: "agent-policy/0.8";
+  spec: "agent-policy/0.9";
   site: { name: string; origin: string };
   /** `agents_txt`: the site's agents.txt, if it has one (SPEC §12). */
   connect: { mcp: string; protected_resource_metadata: string; agents_txt?: string };
@@ -45,7 +45,8 @@ export interface AgentPolicy {
   defaults: {
     unsigned: "deny" | "read-only";
     anonymous_agents: "read-only" | "none";
-    rate: { unsigned: string; anonymous: string; with_principal: string };
+    /** `new_directories` (SPEC §3.2): key directories this site has not fetched in the last day, counted over all requests. */
+    rate: { unsigned: string; anonymous: string; with_principal: string; new_directories: string };
   };
   methods: Record<string, Rule>;
   actions: Record<string, Rule>;
@@ -66,7 +67,7 @@ export interface AgentPolicy {
 export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy["defaults"]["unsigned"] } = {}): AgentPolicy {
   const usd = (amount: number) => ({ amount, currency: "USD", per: "transaction" as const });
   return {
-    spec: "agent-policy/0.8",
+    spec: "agent-policy/0.9",
     site: { name: "Example Air", origin },
 
     connect: {
@@ -83,7 +84,7 @@ export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy[
     defaults: {
       unsigned: overrides.unsigned ?? "deny",
       anonymous_agents: "read-only",
-      rate: { unsigned: "10/min", anonymous: "30/min", with_principal: "120/min" },
+      rate: { unsigned: "10/min", anonymous: "30/min", with_principal: "120/min", new_directories: "10/min" },
     },
 
     methods: {
