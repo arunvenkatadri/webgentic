@@ -122,14 +122,13 @@ export class Refusal extends Error {
   }
 }
 
-/** SPEC §7: one grant status answer. `max_age` (v9): how long this answer may be relied on, in seconds. */
+/** SPEC §7: one grant status answer. (v10 cut v9's per-answer `max_age`: the AS's metadata says it.) */
 export interface GrantStatusAnswer {
   active: boolean;
   sub?: string;
   act?: { sub?: string };
   cnf?: { jkt?: string };
   authorization_details?: AgentPolicyDetails[];
-  max_age?: number;
 }
 
 /** An authorization server the site trusts (listed in its RFC 9728 metadata). */
@@ -142,8 +141,8 @@ export interface TrustedIssuer {
   grantStatus: (grantId: string, resource: string) => Promise<GrantStatusAnswer>;
   /**
    * SPEC §7: how long an answer about a grant may be relied on, in seconds: `agent_policy_grant_max_age` (at
-   * most 60), or, while the site holds a live grant-change subscription at this AS (v9, §7.3),
-   * `agent_policy_grant_events_max_age` (at most 900).
+   * most 60), or, while the site's grant-change subscription at this AS is live (§7.3: v10, refreshed in the
+   * last minute and found in place), `agent_policy_grant_events_max_age` (at most 900).
    */
   grantMaxAgeS: () => Promise<number>;
   /** SPEC §5.5: withdraw a card from the person's app; false if the AS can't (no cancel endpoint). */
@@ -192,8 +191,19 @@ export interface GatewayOptions {
   directoryFetchRate?: string;
   /** SPEC §3.2: override `defaults.rate.new_directories` (tests). */
   newDirectoryRate?: string;
-  /** SPEC §5.2 (MAY): hold a retry whose confirmation is still pending this long, so the agent need not poll. Default 0. */
-  retryHoldMs?: number;
+  /**
+   * SPEC §5.3 (v10): `retry_after` on a pending ask: the least seconds a client with no word from its host
+   * waits before retrying (default 1). v10 cut v9's MAY to hold a pending retry open.
+   */
+  retryAfterS?: number;
+  /**
+   * SPEC §5.1 (v10): who is signed in on the approval page (an OpenID Connect session at the grant's issuer,
+   * kept by the site), and how to send someone to sign in there.
+   */
+  approvalSession?: {
+    who: (req: Request) => { iss: string; sub: string } | undefined;
+    signIn: (req: Request, res: Response, c: { iss: string; sub: string; returnTo: string }) => void | Promise<void>;
+  };
 }
 
 /** SPEC §7: the person's permissions, from one answer about the grant: the token's copy or a grant status answer. */
@@ -201,8 +211,6 @@ export interface GrantAnswer {
   source: "token" | "grant_status";
   /** When the answer was given (the token's `iat`, or when grant status answered), on the token clock. */
   at: number;
-  /** v9: the answer's own `max_age`, if it carried one (ms). */
-  maxAgeMs?: number;
   actions: string[];
   limits: Record<string, Limit>;
   events: Record<string, EventSubscription>;
@@ -336,8 +344,6 @@ export class Gateway {
   private rate = new Map<string, number[]>();
   private spend = new Map<string, { t: number; amount: number }[]>(); // `${sub} ${jkt} ${action}` -> rolling 24 h
   private confirmations = new Map<string, Confirmation>(); // id -> confirmation
-  /** 2025-11-25 clients: the capabilities each key declared in `initialize` (later requests don't repeat them). */
-  private legacyCapabilities = new Map<string, Record<string, any>>();
   /** SPEC §7.3 (v9): when the AS last said each grant changed (token clock); older answers are not fresh. */
   private grantChangedAt = new Map<string, number>();
   /** SPEC §7.3 (v9): when the site's grant-change subscription at each AS last had a gap or ended. */
@@ -362,7 +368,7 @@ export class Gateway {
   readonly revokedKeys = new Set<string>();
   private directoryRate;
   private refetchMs: number;
-  private retryHoldMs: number;
+  private retryAfterS: number;
   private rates;
   private proofKey: { privateKey: KeyObject; publicKey: KeyObject };
   private issuers: Map<string, TrustedIssuer>;
@@ -376,7 +382,7 @@ export class Gateway {
     this.directoryRate = opts.directoryFetchRate ? parseRate(opts.directoryFetchRate) : undefined;
     this.newDirectoryRate = parseRate(opts.newDirectoryRate ?? opts.policy.defaults.rate.new_directories);
     this.refetchMs = opts.directoryRefetchMs ?? DIRECTORY_REFETCH_MS;
-    this.retryHoldMs = opts.retryHoldMs ?? 0;
+    this.retryAfterS = opts.retryAfterS ?? 1;
     this.proofKey = generateKeyPairSync("ed25519");
     this.issuers = new Map(opts.issuers.map((i) => [i.issuer, i]));
   }
@@ -670,17 +676,12 @@ export class Gateway {
   private readMessage(req: Request, caller: Caller, msg: JsonRpcRequest | undefined) {
     const params = msg?.params ?? {};
     const meta = (params._meta ?? {}) as Record<string, any>;
-    const who = caller.jkt ?? `ip ${caller.ip}`;
-    let caps: Record<string, any>;
-    let era: ClientView["era"];
-    if (meta[PROTOCOL_VERSION_META]) {
-      era = "2026-07-28";
-      caps = meta[CLIENT_CAPABILITIES_META] ?? {};
-    } else {
-      era = "2025-11-25";
-      if (msg?.method === "initialize") this.legacyCapabilities.set(who, params.capabilities ?? {});
-      caps = this.legacyCapabilities.get(who) ?? {};
-    }
+    const era: ClientView["era"] = meta[PROTOCOL_VERSION_META] ? "2026-07-28" : "2025-11-25";
+    // SPEC §0 (v10): the capabilities are read from this request alone. On 2026-07-28 every request carries
+    // them; on 2025-11-25 a stateless server has no record of `initialize`, so a client that knows the
+    // extension repeats them in the same `_meta` key, and one that doesn't counts as having no URL
+    // elicitation (in-band refusal, CIBA). v10 cut v9's memory of `initialize` per agent key.
+    const caps: Record<string, any> = meta[CLIENT_CAPABILITIES_META] ?? (msg?.method === "initialize" ? (params.capabilities ?? {}) : {});
     caller.client = { era, canUrl: !!caps.elicitation?.url, knowsExtension: !!caps.extensions?.[EXTENSION_ID] };
     const ours = (meta[EXTENSION_ID] ?? {}) as AgentMeta;
     caller.offer = typeof ours.offer === "string" ? ours.offer : undefined;
@@ -995,8 +996,8 @@ export class Gateway {
   /**
    * SPEC §7: the grant decides; a token carries a copy of it as of its `iat`. A write or spend is checked
    * against the newest answer about the grant that is still fresh: the token's own copy, or a grant status
-   * answer this site keeps. Fresh means: no older than the answer's own `max_age` if it has one (v9), else
-   * the AS's `agent_policy_grant_max_age`; not dated more than the 30 s clock skew in the future (v9); and
+   * answer this site keeps. Fresh means: no older than the AS's `agent_policy_grant_max_age` (or its events
+   * max-age while the site's grant-change feed is live, §7.3); not dated more than the 30 s clock skew in the future (v9); and
    * not older than the last change the AS pushed for the grant (v9, §7.3). If neither is fresh, the site asks
    * grant status now and keeps the answer. v9: an answer can only narrow the token's copy (actions both
    * allow, the lower limit, event types and auto_accept rules both have); what it adds needs a new token.
@@ -1012,7 +1013,7 @@ export class Gateway {
     const fromToken: GrantAnswer = { source: "token", at: p.iat, actions: p.actions, limits: p.limits, events: p.events };
     const kept = this.grantAnswers.get(p.grantId);
     const fresh = (a: GrantAnswer | undefined): a is GrantAnswer =>
-      !!a && now - a.at >= -CLOCK_SKEW_S * 1000 && now - a.at < Math.min(maxAgeMs, a.maxAgeMs ?? Infinity) && a.at >= changed;
+      !!a && now - a.at >= -CLOCK_SKEW_S * 1000 && now - a.at < maxAgeMs && a.at >= changed;
     let answer = [fromToken, kept].filter(fresh).sort((a, b) => b.at - a.at)[0];
     if (!answer) {
       const unavailable = (why: string) =>
@@ -1049,7 +1050,6 @@ export class Gateway {
     const answer: GrantAnswer = {
       source: "grant_status",
       at: tokenClock.now(),
-      ...(typeof st.max_age === "number" ? { maxAgeMs: Math.max(0, st.max_age) * 1000 } : {}),
       ...detailsOf(st.authorization_details),
     };
     this.grantAnswers.set(grantId, answer);
@@ -1208,7 +1208,7 @@ export class Gateway {
         throw new Refusal(
           "needs_confirmation",
           open.status === "approved" ? "the person approved; retry with the proof" : "waiting for the person to approve",
-          { action, ...(offer ? { offer_id: offer.offer_id } : {}), confirmation: this.publicConfirmation(open) },
+          { action, ...(offer ? { offer_id: offer.offer_id } : {}), confirmation: this.publicConfirmation(open), ...(open.status === "pending" ? { retry_after: this.retryAfterS } : {}) },
         );
       }
       // SPEC §5.3: expired unanswered: the person never said no, so the next call asks again.
@@ -1292,6 +1292,7 @@ export class Gateway {
       action,
       ...(offer ? { offer_id: offer.offer_id } : {}),
       confirmation: this.publicConfirmation(c),
+      retry_after: this.retryAfterS, // SPEC §5.3 (v10)
     });
   }
 
@@ -1348,8 +1349,8 @@ export class Gateway {
   }
 
   /**
-   * SPEC §5.3, §5.4 (v9): the proof is this call's; is it approved? Pending: the same needs_confirmation
-   * (after holding the retry up to `retryHoldMs`, MAY). Denied: confirmation_denied. Expired unanswered:
+   * SPEC §5.3, §5.4 (v9): the proof is this call's; is it approved? Pending: the same needs_confirmation,
+   * with `retry_after` (v10; v9's hold of the retry is gone). Denied: confirmation_denied. Expired unanswered:
    * undefined (the call asks again). On a card where the person picked another offer than the one this
    * call carries: `offer_chosen`, with the proof for the pick.
    */
@@ -1357,12 +1358,8 @@ export class Gateway {
     const c = this.confirmations.get(proved.confirmationId);
     if (!c) throw new Refusal("confirmation_mismatch", "the proof is for a confirmation this site does not know", { action });
     await this.refresh(c);
-    if (c.status === "pending" && this.retryHoldMs > 0) {
-      await Promise.race([c.settled, new Promise((r) => setTimeout(r, Math.max(0, Math.min(this.retryHoldMs, c.expires - Date.now()))))]);
-      await this.refresh(c);
-    }
     const shown = { action, confirmation: this.publicConfirmation(c) };
-    if (c.status === "pending") throw new Refusal("needs_confirmation", "waiting for the person to approve", shown);
+    if (c.status === "pending") throw new Refusal("needs_confirmation", "waiting for the person to approve", { ...shown, retry_after: this.retryAfterS });
     if (c.status === "denied") {
       for (const [k, id] of this.openConfirmation) if (id === c.id) this.openConfirmation.delete(k);
       throw new Refusal("confirmation_denied", "the person said no", shown);
@@ -1496,19 +1493,23 @@ export class Gateway {
   // --- SPEC §5.1 (v9) the site's approval page ------------------------------------------------------
 
   /**
-   * GET /approve/{id}: the page the URL-mode elicitation opens. The person must be signed in at the site
-   * (the demo's stand-in: an `x-demo-person` header for the session), and SEP-1036 requires that it be the
-   * same person the request is for: anyone else gets 403. A cancelled confirmation answers 410 and says so.
-   * POST /approve/{id} `{ approve, offer_id? }` records the answer. Either way the page shows the outcome
-   * the site decided (v9: also when the agent cancelled before the person answered).
+   * GET /approve/{id}: the page the URL-mode elicitation opens. SPEC §5.1 (v10): the person signs in with
+   * OpenID Connect at the grant's issuer (the site is already its OAuth client, §5.5), asking for an ID token
+   * whose `sub` is the grant's (OIDC Core §5.5.1), and the site keeps that session. Nobody signed in, or
+   * signed in at another issuer: sent to sign in there. Signed in as someone else: 403. A cancelled
+   * confirmation answers 410 and says so. POST /approve/{id} `{ approve, offer_id? }` records the answer.
+   * Either way the page shows the outcome the site decided. What the page looks like is the site's own.
    */
   approvalPage() {
     return async (req: Request, res: Response) => {
       const c = this.confirmations.get(String(req.params.id));
-      const person = req.get("x-demo-person");
       if (!c) return void res.status(404).json({ error: "not_found" });
-      if (!person) return void res.status(401).json({ error: "sign_in", detail: `Sign in with ${this.opts.policy.site.name} (or your own account provider) to review this request.` });
-      if (person !== c.sub) return void res.status(403).json({ error: "wrong_person", detail: "This request is for someone else. Sign in as the person it is for." });
+      const session = this.opts.approvalSession?.who(req);
+      if (!session || session.iss !== c.iss) {
+        if (this.opts.approvalSession) return void (await this.opts.approvalSession.signIn(req, res, { iss: c.iss, sub: c.sub, returnTo: req.originalUrl }));
+        return void res.status(401).json({ error: "sign_in", detail: `Sign in with ${this.opts.policy.site.name} (or your own account provider) to review this request.` });
+      }
+      if (session.sub !== c.sub) return void res.status(403).json({ error: "wrong_person", detail: "This request is for someone else. Sign in as the person it is for." });
       await this.refresh(c);
       if (c.status === "cancelled") return void res.status(410).json({ id: c.id, status: c.status, outcome: "Cancelled by the agent. Nothing was done, and nothing here can approve it." });
       if (req.method === "POST") {
@@ -1519,7 +1520,7 @@ export class Gateway {
         if (c.authReqId) await this.issuers.get(c.iss)?.cancelConfirmation?.(c.authReqId).catch(() => false);
         return void res.json({ id: c.id, status: c.status as string, ...(c.offerId ? { offer_id: c.offerId } : {}), outcome: (c.status as string) === "approved" ? "Approved. Go back to your agent: it continues on its own." : "Declined. Nothing will be done." });
       }
-      res.json({ id: c.id, status: c.status, expires: new Date(c.expires).toISOString(), request: c.request });
+      res.json({ id: c.id, status: c.status, expires: new Date(c.expires).toISOString(), request: c.request, signed_in: session });
     };
   }
 

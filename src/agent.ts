@@ -23,7 +23,7 @@ import type { AgentKey } from "./keys.ts";
 import { contentDigest } from "./keys.ts";
 import { EXTENSION_ID, EXTENSION_REVISION, autoAcceptFailures, type AgentPolicy, type AutoAcceptConditions } from "./policy.ts";
 import type { AgentPolicyDetails } from "./auth-server.ts";
-import { CONFIRM_INPUT_KEY, REFUSAL_RPC_CODE, TOKEN_COMPONENTS, type AgentMeta } from "./gateway.ts";
+import { CLIENT_CAPABILITIES_META, CONFIRM_INPUT_KEY, REFUSAL_RPC_CODE, TOKEN_COMPONENTS, type AgentMeta } from "./gateway.ts";
 import type { EventOffer, SiteEvent } from "./events.ts";
 import { tokenClock } from "./clock.ts";
 import type { InboxHandler, Inboxes } from "./operator.ts";
@@ -165,8 +165,13 @@ export class Agent implements InboxHandler {
   /** `ask` (default): put offers to the person on the site's page. `hold`: do nothing with them (tests accept by hand). */
   offerHandling: "ask" | "hold" = "ask";
   readonly events: EventRecord[] = [];
-  /** How long to wait between retries while the person decides (CIBA path; the URL path waits for `onUrl`). */
-  pollMs = 100;
+  /**
+   * SPEC §5.3 (v10): with no word from the host that the person is back (the CIBA path), the agent waits the
+   * site's `retry_after` before each retry. This is the wait when the site gives none.
+   */
+  pollMs = 1000;
+  /** The site's `retry_after` (seconds) for each pending confirmation, by id. */
+  private retryAfter = new Map<string, number>();
   private seen = new Set<string>(); // event_id (at-least-once delivery, SPEC §11.2)
   private seenWebhooks = new Set<string>(); // webhook-id
   private secrets = new Map<string, string[]>(); // subscription id -> secrets
@@ -271,7 +276,7 @@ export class Agent implements InboxHandler {
         ? []
         : [{ id: EXTENSION_ID, setup: (ctx) => void ctx.capability({ revision: EXTENSION_REVISION }) }]; // SPEC §0
     this.client = new Client(
-      { name: "demo-agent", version: "0.10.0" },
+      { name: "demo-agent", version: "0.11.0" },
       {
         versionNegotiation: { mode: this.options.era === "legacy" ? "legacy" : "auto" },
         capabilities: this.options.urlElicitation === false ? {} : { elicitation: { url: {} } },
@@ -285,6 +290,14 @@ export class Agent implements InboxHandler {
 
   get mcp() {
     return this.client!;
+  }
+
+  /** What this client declares (SPEC §0): URL-mode elicitation unless it has no screen, and the extension. */
+  capabilities(): Record<string, unknown> {
+    return {
+      ...(this.options.urlElicitation === false ? {} : { elicitation: { url: {} } }),
+      ...(this.options.extension === false ? {} : { extensions: { [EXTENSION_ID]: { revision: EXTENSION_REVISION } } }),
+    };
   }
 
   /** The era the connection landed on (SPEC §0). */
@@ -351,7 +364,11 @@ export class Agent implements InboxHandler {
     const mrtr = !!next.confirmation && this.viaRequestState.has(next.confirmation);
     if (next.confirmation && !mrtr) ours.confirmation = next.confirmation;
     if (next.cancel && !mrtr) ours.cancel = true;
-    const params: Record<string, unknown> = { name, arguments: args, ...(Object.keys(ours).length ? { _meta: { [EXTENSION_ID]: ours } } : {}) };
+    const meta: Record<string, unknown> = Object.keys(ours).length ? { [EXTENSION_ID]: ours } : {};
+    // SPEC §0 (v10): on 2025-11-25 a stateless server can't see what `initialize` declared, so a client that
+    // knows the extension repeats its capabilities on every request, in the key 2026-07-28 uses.
+    if (this.options.extension !== false && this.era === "2025-11-25") meta[CLIENT_CAPABILITIES_META] = this.capabilities();
+    const params: Record<string, unknown> = { name, arguments: args, ...(Object.keys(meta).length ? { _meta: meta } : {}) };
     if (mrtr) {
       // MCP 2026-07-28 MRTR: echo the site's requestState, with the answer to its URL-mode request.
       params.requestState = next.confirmation;
@@ -367,7 +384,7 @@ export class Agent implements InboxHandler {
         const body = el?._meta?.[EXTENSION_ID]?.agent_policy_refusal as RefusalBody | undefined;
         if (!body) throw err;
         this.presentUrl(el.url, el.message, body.confirmation!);
-        throw new PolicyRefused(body, "url-elicitation-required");
+        throw this.refused(body, "url-elicitation-required");
       }
       throw err;
     }
@@ -379,12 +396,18 @@ export class Agent implements InboxHandler {
       body.confirmation = { ...body.confirmation!, proof: result.requestState };
       this.viaRequestState.add(result.requestState);
       this.presentUrl(req.params.url, req.params.message, body.confirmation);
-      throw new PolicyRefused(body, "input-required");
+      throw this.refused(body, "input-required");
     }
     const refusal = (result.structuredContent as { agent_policy_refusal?: RefusalBody } | undefined)?.agent_policy_refusal;
-    if (result.isError && refusal) throw new PolicyRefused(refusal, "tool-result");
+    if (result.isError && refusal) throw this.refused(refusal, "tool-result");
     const text = (result.content as { type: string; text: string }[])[0]?.text;
     return JSON.parse(text);
+  }
+
+  /** A refusal; for a pending ask, remember the site's `retry_after` (SPEC §5.3, v10). */
+  private refused(body: RefusalBody, via: Via) {
+    if (body.reason === "needs_confirmation" && body.confirmation?.id && typeof body.retry_after === "number") this.retryAfter.set(body.confirmation.id, body.retry_after);
+    return new PolicyRefused(body, via);
   }
 
   /** Show the site's page to the person, once per confirmation. */
@@ -404,7 +427,11 @@ export class Agent implements InboxHandler {
    */
   async awaitConfirmation(name: string, args: Record<string, unknown>, c: ConfirmationInfo, opts: { offer?: string; timeoutMs?: number } = {}) {
     const deadline = Date.now() + (opts.timeoutMs ?? 120_000);
-    await this.personBack.get(c.id);
+    // SPEC §5.3 (v10): retry at once when the host says the person is back from the page; with no such
+    // word, wait the site's `retry_after` first, and between retries.
+    const wait = () => sleep((this.retryAfter.get(c.id) ?? this.pollMs / 1000) * 1000);
+    if (this.personBack.has(c.id)) await this.personBack.get(c.id);
+    else await wait();
     for (;;) {
       try {
         this.confirmation = c.proof;
@@ -412,7 +439,7 @@ export class Agent implements InboxHandler {
         return await this.call(name, args);
       } catch (err) {
         if (!(err instanceof PolicyRefused) || err.body.reason !== "needs_confirmation" || err.body.confirmation?.id !== c.id || Date.now() > deadline) throw err;
-        await sleep(this.pollMs);
+        await wait();
       }
     }
   }
@@ -506,13 +533,15 @@ export class Agent implements InboxHandler {
 
   /** SPEC §11.1: end this grant's subscriptions at the site (events/unsubscribe). */
   async unsubscribeEvents() {
+    // SPEC §11.1 (v10): ending a subscription needs a live token, which the key-bound refresh token gives.
+    if (this.subscriptions.size && this.token && this.refresh && isExpired(this.token)) await this.refreshToken();
     for (const [id, type] of [...this.subscriptions]) {
       await this.client!.request({ method: "events/unsubscribe", params: { name: type, arguments: {}, delivery: { mode: "webhook", url: this.inbox } } } as any, UnsubscribeEventsResultSchema).catch(() => undefined);
       this.subscriptions.delete(id);
     }
   }
 
-  /** SPEC §11.1: close this grant's receiver. A delivery that still comes gets 410 Gone, and the site ends the subscription. */
+  /** SPEC §11.1: close this grant's receiver. A delivery that still comes gets 410 Gone, which drops that delivery (v10); unsubscribe first. */
   closeInbox() {
     if (this.inbox) this.inboxes?.close(this.inbox);
     this.inbox = undefined;

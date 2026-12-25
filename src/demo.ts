@@ -1,6 +1,9 @@
 // npm run demo [-- --confirm=auto|prompt] [-- --consent=yes|no]
 //
-// An airline day with Agent Policy (agent-policy/0.10, an MCP extension) at Example Air, printing each step:
+// An airline day with Agent Policy (agent-policy/0.11, an MCP extension) at Example Air, printing each step.
+// v10: the approval page signs the person in with OpenID Connect at the grant's issuer; a pending ask says
+// when to retry; the site refreshes its grant-change subscription every minute; agent subscriptions last as
+// long as the grant; a 2025-11-25 agent repeats its capabilities on every request.
 //   Alice, a gold Example Air Miles member, has her agent book a flight (Example Air asks her through MCP's
 //   URL-mode elicitation: its own approval page; the proof is the MRTR requestState) and change her seat
 //   with no prompt, then stops letting it book at her AS (the site checks what she allows now).
@@ -98,7 +101,9 @@ async function approve(req: ConfirmRequest, from: string): Promise<boolean | str
   approvalsSeen++;
   await new Promise((r) => setTimeout(r, 100)); // let the agent print the refusal first
   const d = req.authorization_details[0].display;
-  person(`${/web$/.test(from) ? `opens ${from.replace(/ web$/, "")}'s approval page (the host showed the URL; signed in there)` : `push from the ${from} app`}: "${req.binding_message}"${d.amount !== undefined ? `, ${d.amount} ${d.currency}` : ""}`);
+  const page = / web( \(signed in at (.*)\))?$/.exec(from);
+  const signedIn = page?.[2] === acmeUrl ? "Acme ID" : page?.[2] ? "Example Air" : undefined;
+  person(`${page ? `opens ${from.replace(/ web.*$/, "")}'s approval page (the host showed the URL; signed in with OpenID Connect at ${signedIn}, as the grant's sub)` : `push from the ${from} app`}: "${req.binding_message}"${d.amount !== undefined ? `, ${d.amount} ${d.currency}` : ""}`);
   info(`${c.dim}   card: ${d.items.map((i) => `${i.label}: ${i.value}`).join(" · ")} · agent ${req.authorization_details[0].agent}${c.reset}`);
   if (holdCard) return holdCard;
   if (d.choices) {
@@ -148,8 +153,8 @@ function printEvent(rec: EventRecord) {
   info(`${tag} ${rec.type}: ${rec.outcome}`);
 }
 
+let acmeUrl = "";
 async function main() {
-  let acmeUrl = "";
   const stack = await startStack({
     consent,
     approve,
@@ -465,6 +470,7 @@ async function main() {
     info(`iss=${decodeJwt(carol.token!).iss} (Acme ID), no membership claim`);
     const c1 = await expectRefusal(() => carol.call("book_flight", { flight_id: "EA210" }));
     info(`her agent declared no URL elicitation (no screen), so Example Air pushed a card through Acme ID (CIBA): pushed_to ${c1.body.confirmation!.pushed_to}; the proof came in the refusal`);
+    info(`no host can tell her agent she has answered, so it retries with the proof after the ask's retry_after (${c1.body.retry_after} s), and again after each "still waiting"`);
     const cb = await carol.awaitConfirmation("book_flight", { flight_id: "EA210" }, c1.body.confirmation!);
     ok(`booked ${cb.id}: ${cb.flight_id}, perks: ${JSON.stringify(cb.perks)}`);
 
@@ -483,6 +489,9 @@ async function main() {
     info(`a late "approve" on a stale screen does nothing: the confirmation is still ${stack.site.gateway.confirmationState(c2.body.confirmation!.id)}; her seat is ${(await carol.readResource(`bookings://${cb.id}`)).seat}`);
 
     step("Carol lowers her booking limit at Acme ID to $300. Acme ID tells Example Air at once (its MCP Events grant-change feed)");
+    // SPEC §7.3 (v10): the site refreshes its feed subscription at least once a minute; the demo's clock jumped.
+    const refreshed = await stack.site.refreshGrantFeeds();
+    site(`refreshes its grant-change subscription at Acme ID (at least once a minute): ${refreshed[acmeUrl]}, found in place, so the feed is live for another minute`);
     person(`at Acme ID: "my agent may spend at most $300 a day at Example Air"`);
     stack.authControls.acme.setPermissions(carol.grantId!, { limits: { book_flight: { amount: 300, currency: "USD", per: "day" } } });
     await stack.acmeAuth.settled();
@@ -523,7 +532,7 @@ async function main() {
 
     step("A later gate change: the site has no subscription for the grant, and sends nothing");
     const g1 = await stack.site.publish("user:alice", "flight.gate_change", { summary: "EA106 gate C3" });
-    info(`sent ${g1.sent.length}, skipped: ${g1.skipped.map((s) => s.why).join(", ")}; her closed receiver ${inbox.replace(/^https:\/\/[0-9a-f]{8}/, "https://…")} would answer 410 Gone, which ends a subscription`);
+    info(`sent ${g1.sent.length}, skipped: ${g1.skipped.map((s) => s.why).join(", ")}; her closed receiver ${inbox.replace(/^https:\/\/[0-9a-f]{8}/, "https://…")} would answer 410 Gone, which drops a delivery (SEP-3415): the agent unsubscribed first`);
 
     step("Carol revokes her grant at Acme ID while her agent is subscribed: the site ends the subscription with a signed `terminated`");
     personName = "Carol";
@@ -564,6 +573,7 @@ async function main() {
     await old.discover(stack.siteUrl);
     await old.connect();
     info(`era ${old.era}; the extension is in the initialize result's capabilities too`);
+    info(`a stateless 2025-11-25 server keeps nothing from initialize, so this agent repeats its capabilities in every request's _meta["io.modelcontextprotocol/clientCapabilities"]`);
     await old.requestToken("user:dana", { actions: ["book_flight"], limits: { book_flight: { amount: 500, currency: "USD", per: "day" } } }, stack.authUrl);
     personName = "Dana";
     const o1 = await expectRefusal(() => old.call("book_flight", { flight_id: "EA210" }));

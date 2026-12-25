@@ -4,8 +4,8 @@
 /** SPEC §0 (v9): the MCP extension identifier (a placeholder until the extension has a home). */
 export const EXTENSION_ID = "io.github.arunvenkatadri/agent-policy";
 /** SPEC §0: the `revision` both sides advertise in their extension settings (SEP-3392). */
-export const EXTENSION_REVISION = "0.10";
-export const SPEC_VERSION = "agent-policy/0.10";
+export const EXTENSION_REVISION = "0.11";
+export const SPEC_VERSION = "agent-policy/0.11";
 /** SPEC §0: the MCP Events extension (SEP-3415), which §11 delivers through. */
 export const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
 

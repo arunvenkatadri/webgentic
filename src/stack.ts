@@ -29,7 +29,7 @@ async function listen(): Promise<{ server: Server; url: string }> {
 
 export interface StackOptions
   extends Partial<Pick<AuthServerOptions, "consent" | "approve" | "rotateRefreshTokens" | "withdraw">>,
-    Pick<SiteOptions, "unsigned" | "retryBaseMs" | "onDeliveryAttempt" | "directoryFetchRate" | "directoryRefetchMs" | "newDirectoryRate" | "grantEvents" | "retryHoldMs" | "onGrantChanged"> {}
+    Pick<SiteOptions, "unsigned" | "retryBaseMs" | "onDeliveryAttempt" | "directoryFetchRate" | "directoryRefetchMs" | "newDirectoryRate" | "grantEvents" | "retryAfterS" | "subscriptionTtlMs" | "onGrantChanged"> {}
 
 export async function startStack(opts: StackOptions = {}) {
   const as = await listen();
@@ -68,7 +68,8 @@ export async function startStack(opts: StackOptions = {}) {
     directoryRefetchMs: opts.directoryRefetchMs,
     newDirectoryRate: opts.newDirectoryRate,
     grantEvents: opts.grantEvents,
-    retryHoldMs: opts.retryHoldMs,
+    retryAfterS: opts.retryAfterS,
+    subscriptionTtlMs: opts.subscriptionTtlMs,
     onGrantChanged: opts.onGrantChanged,
   });
 
@@ -78,17 +79,43 @@ export async function startStack(opts: StackOptions = {}) {
   await s.start(); // SPEC §7.3: subscribe to Acme ID's grant-change feed
 
   /**
-   * The person's browser on the site's approval page (SPEC §5.1, v9): signed in as `person`, it shows the
-   * card (the `approve` stand-in decides, as on a phone) and sends the answer. Returns the page's outcome.
+   * The person's browser (SPEC §5.1, v10). It is signed in at the person's AS (the demo's stand-in for that
+   * session: an `x-demo-person` header, which only an AS reads) and keeps the site's cookies, one jar per
+   * person. It follows redirects, so the approval page's OpenID Connect sign-in at the grant's issuer runs
+   * as in a real browser.
+   */
+  const jars = new Map<string, string>();
+  async function browse(url: string, person: string, init: RequestInit = {}) {
+    let current = url;
+    let req = init;
+    for (let hop = 0; hop < 8; hop++) {
+      const headers = new Headers(req.headers);
+      headers.set("x-demo-person", person);
+      const jar = jars.get(person);
+      if (jar && new URL(current).origin === site.url) headers.set("cookie", jar);
+      const res = await fetch(current, { ...req, headers, redirect: "manual" });
+      const set = res.headers.get("set-cookie");
+      if (set && new URL(current).origin === site.url) jars.set(person, set.split(";")[0]);
+      if (res.status < 300 || res.status >= 400) return res;
+      current = new URL(res.headers.get("location")!, current).href;
+      req = {};
+    }
+    throw new Error("too many redirects");
+  }
+
+  /**
+   * The person on the site's approval page (SPEC §5.1): signed in there (by OpenID Connect at their AS, v10)
+   * as `person`, it shows the card (the `approve` stand-in decides, as on a phone) and sends the answer.
+   * Returns the page's outcome.
    */
   async function openApproval(url: string, person: string, from = "Example Air web") {
-    const page = await fetch(url, { headers: { "x-demo-person": person } });
+    const page = await browse(url, person);
     const shown = (await page.json()) as any;
     if (page.status !== 200) return { ...shown, status: page.status };
-    const answer = await approve(shown.request, from);
-    const res = await fetch(url, {
+    const answer = await approve(shown.request, shown.signed_in ? `${from} (signed in at ${shown.signed_in.iss})` : from);
+    const res = await browse(url, person, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-demo-person": person },
+      headers: { "content-type": "application/json" },
       body: JSON.stringify(typeof answer === "string" ? { approve: true, offer_id: answer } : { approve: answer === true }),
     });
     return { ...((await res.json()) as any), status: res.status };
@@ -109,6 +136,7 @@ export async function startStack(opts: StackOptions = {}) {
     /** The operator's private receivers (SPEC §11.1): agents open one per grant and close it on disconnect. */
     inboxes: op.inboxes,
     openApproval,
+    browse,
     /** Publish an agent's public key in the operator's directory. */
     publishKey: (jwk: JWK) => operatorKeys.push(jwk),
     /** Key compromise (SPEC §7): the operator removes the key from its directory. */
@@ -118,6 +146,7 @@ export async function startStack(opts: StackOptions = {}) {
     },
     acmeAuth,
     async close() {
+      s.stop();
       for (const srv of [as.server, operator.server, site.server]) {
         srv.closeAllConnections();
         await new Promise((r) => srv.close(r));

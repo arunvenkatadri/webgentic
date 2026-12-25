@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agent Policy v9: the flow</title>
+<title>Agent Policy v10: the flow</title>
 <style>
   body{margin:0 auto;max-width:960px;padding:16px;background:var(--background,#fff);color:var(--foreground,#171717);font-family:var(--font-sans,system-ui,sans-serif)}
   svg{width:100%;height:auto;display:block}
@@ -25,7 +25,7 @@
   .legend span{display:inline-flex;align-items:center;gap:8px}
   .sw{width:22px;height:12px;border-radius:3px;background:var(--card,#fafafa);display:inline-block}
 </style></head><body>
-<h1 style="font-size:20px;margin:4px 0">Agent Policy (agent-policy/0.10, an MCP extension): one booking, one cancellation</h1>
+<h1 style="font-size:20px;margin:4px 0">Agent Policy (agent-policy/0.11, an MCP extension): one booking, one cancellation</h1>
 <p style="font-size:13px;color:var(--muted-foreground,#666);margin:0 0 12px">Steps 1–10: a gold member's agent books with the person's approval, asked through MCP URL-mode elicitation on the site's own page.
 Steps 11–16: the site sends a cancellation over an MCP Events webhook subscription for this grant; the offers go to the person on one page, and picking one is the approval.
 See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README.md">README.md</a>.</p>
@@ -92,12 +92,12 @@ See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README
   <!-- 6 ask person -->
   <circle class="n" cx="22" cy="382" r="10"/><text class="nt" x="22" y="386">6</text>
   <line class="mb" x1="638" y1="386" x2="82" y2="386"/>
-  <text class="lb" x="360" y="378">host opens the site's page: "Book EA100 for $420?" (she is signed in there)</text>
+  <text class="lb" x="360" y="378">host opens the site's page: "Book EA100 for $420?" (she signs in there with OpenID Connect at her AS)</text>
 
   <!-- 7 approve -->
   <circle class="n" cx="22" cy="428" r="10"/><text class="nt" x="22" y="432">7</text>
   <line class="m" x1="80" y1="432" x2="638" y2="432"/>
-  <text class="l" x="360" y="424">approves on the page (the site checks it is her)</text>
+  <text class="l" x="360" y="424">approves on the page (the ID token's sub is the grant's)</text>
 
   <!-- 8 proof -->
   <circle class="n" cx="22" cy="474" r="10"/><text class="nt" x="22" y="478">8</text>
@@ -170,8 +170,9 @@ See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README
   <text class="ct" x="54" y="1142">the gateway checks her rule as it is now (grant status, or her token's copy only while it is fresh), against the offer's facts, and records that her rule decided.</text>
   <text class="ct" x="54" y="1162">A paid offer (an upgrade for $150) is never accepted automatically: auto_accept_not_allowed, so it goes to the person.</text>
   <text class="ct" x="54" y="1182">She turns that rule off, or stops the agent booking, at her AS: at once (here the site is her AS; Acme ID pushes agent_policy.grant_changed to the site over MCP Events).</text>
-  <text class="ct" x="54" y="1222">An agent with no screen gets a CIBA card on her phone instead; cancelling it (retry with the proof + cancel) withdraws it, and a late tap does nothing.</text>
-  <text class="ct" x="54" y="1242">She disconnects: events/unsubscribe, the grant is revoked, the receiver closed (410 Gone). Revoked at her AS: the site ends the subscriptions with a signed terminated.</text>
+  <text class="ct" x="54" y="1202">Her subscriptions last as long as the grant (no TTL to refresh); the site refreshes its AS feed every minute, so a dead feed is noticed.</text>
+  <text class="ct" x="54" y="1222">An agent with no screen gets a CIBA card on her phone instead, and retries after the ask's retry_after; cancelling (retry with the proof + cancel) withdraws the card.</text>
+  <text class="ct" x="54" y="1242">She disconnects: events/unsubscribe, the grant is revoked, the receiver closed. Revoked at her AS: the site ends the subscriptions with a signed terminated.</text>
 </svg>
 <div class="legend">
   <span><i class="sw" style="border:2.5px solid var(--chart-1,#2563eb)"></i>what we're building</span>

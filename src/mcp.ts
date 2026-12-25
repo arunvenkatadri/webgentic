@@ -161,7 +161,7 @@ interface Who {
  * extension for §11). The tools never look at them.
  */
 export function createMcpServer(store: Store, media: { uri: string; index: () => unknown }, extensions: ServerExtension[] = []) {
-  const server = new McpServer({ name: "example-air", version: "0.10.0" }, { extensions });
+  const server = new McpServer({ name: "example-air", version: "0.11.0" }, { extensions });
   const who = (ctx: { http?: { authInfo?: { extra?: Record<string, unknown> } } }) => (ctx.http?.authInfo?.extra ?? {}) as Who;
   const mine = (id: string, w: Who) => {
     const b = store.bookings.get(id);

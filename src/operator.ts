@@ -57,7 +57,7 @@ export function createOperatorApp(publicOrigin: string, getKeys: () => JWK[]) {
   app.post("/inbox/:id", express.raw({ type: "*/*" }), async (req, res) => {
     const id = String(req.params.id);
     if (closed.has(id)) {
-      res.status(410).end(); // SPEC §11.1: closed; the site ends the subscription
+      res.status(410).end(); // SPEC §11.1: closed; SEP-3415 drops that delivery (v10: the subscription stays until the agent unsubscribes)
       return;
     }
     const handler = open.get(id);

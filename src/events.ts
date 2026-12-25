@@ -10,8 +10,10 @@
 //
 // What stays Agent Policy's: the event body (`SiteEvent`: binding offers with `hold_until` and `facts`),
 // the rule that the site checks the grant before every event, and that revoking the grant ends its
-// subscriptions (`terminated`, Forbidden). A 410 from the receiver ends the subscription too (v9: the
-// Events extension only stops that one delivery).
+// subscriptions (`terminated`, Forbidden). v10: the grant, not a TTL, bounds a subscription's life, so the
+// site grants the longest lifetime it can (the SDK can't grant SEP-3415's "no expiry", so a year), and an
+// agent need not wake up to refresh it. A 410 from a closed receiver now drops that one delivery, as
+// SEP-3415 says (v9 ended the subscription); the agent ends its subscriptions with `events/unsubscribe`.
 //
 // Agent side: `verifyWebhookRequest` from the SDK client (in agent.ts).
 import { randomUUID } from "node:crypto";
@@ -47,7 +49,7 @@ export interface SiteEvent {
 export interface DeliveryResult {
   event_id: string;
   delivered: boolean;
-  /** The receiver answered 410 Gone: the site ended the subscription (SPEC §11.1). */
+  /** The receiver answered 410 Gone: that delivery is dropped (SEP-3415), the subscription stays (SPEC §11.1, v10). */
   gone?: boolean;
   attempts: { at: number; status: number | string }[];
 }
@@ -69,7 +71,7 @@ export interface SiteEventsOptions {
   fetch: typeof fetch;
   /** The waits between attempts (SEP-3415 suggests 3 to 5 attempts within 10 to 15 minutes). */
   retryDelaysMs: number[];
-  /** Longest a subscription lives without a refresh. */
+  /** SPEC §11.1 (v10): the lifetime granted to a subscription (default a year; the grant bounds it). */
   ttlMs?: number;
   onAttempt?: (a: Attempt, nextDelayMs?: number) => void;
 }
@@ -84,6 +86,9 @@ const EventPayload = z.looseObject({
   expires: z.string(),
   summary: z.string(),
 });
+
+/** SPEC §11.1 (v10): what the site grants: SEP-3415's `refreshBefore: null` where it can, here a year. */
+export const SUBSCRIPTION_TTL_MS = 365 * 86_400_000;
 
 export function createSiteEvents(opts: SiteEventsOptions) {
   const store = new InMemoryWebhookSubscriptionStore();
@@ -114,16 +119,11 @@ export function createSiteEvents(opts: SiteEventsOptions) {
     const ok = typeof a.status === "number" && a.status >= 200 && a.status < 300;
     const next = ok || a.status === 410 || a.status === 413 ? undefined : opts.retryDelaysMs[n - 1];
     opts.onAttempt?.(a, next);
-    // SPEC §11.1 (v9): a 410 from an Agent Policy receiver means the agent has closed it: end the subscription.
-    if (a.status === 410 && subscriptionId) {
-      await store.delete(subscriptionId);
-      subscriptions.delete(subscriptionId);
-    }
     return out;
   };
 
   const extension = new EventsExtension({
-    webhookTtlMs: opts.ttlMs ?? 24 * 3_600_000,
+    webhookTtlMs: opts.ttlMs ?? SUBSCRIPTION_TTL_MS,
     webhookSender: sender,
     webhookStore: store,
     webhookRetryDelaysMs: opts.retryDelaysMs,

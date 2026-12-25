@@ -24,8 +24,8 @@
 //                            Asked by grant_id, not by token. Only for grants whose resource is on the
 //                            client's origin.
 //                            Its RFC 8414 metadata says how long a site may rely on an answer
-//                            (`agent_policy_grant_max_age`, SPEC §7: at most 60 s; 0 for the site's own AS),
-//                            and (v9) every answer carries its own `max_age`.
+//                            (`agent_policy_grant_max_age`, SPEC §7: at most 60 s; 0 for the site's own AS).
+//                            v10: answers no longer carry their own `max_age`; the metadata is the one place.
 // - POST /oauth/token grant_type=client_credentials : (v9) a short token for the AS's own MCP endpoint.
 // - /agent-policy/mcp      : SPEC §7.3 (v9), with `grantEvents`: an MCP server whose only feature is the
 //                            Events extension (SEP-3415), with one event type, `agent_policy.grant_changed`.
@@ -39,13 +39,20 @@
 // - POST /bc-cancel        : SPEC §5.5 (v8): the site withdraws a card the agent cancelled. The person's app
 //                            removes it (`withdraw` stands in for that), and a later answer is ignored: the
 //                            request stays `cancelled`.
+// - GET  /oauth/authorize, POST /oauth/token grant_type=authorization_code : SPEC §5.1 (v10), OpenID Connect
+//                            for the site's approval page. The site, as the client it already is, asks for an
+//                            ID token whose `sub` is the grant's (the `claims` parameter, OIDC Core §5.5.1);
+//                            the AS answers only if that person is the one signed in here (the demo's stand-in
+//                            for the AS's own session: an `x-demo-person` header), and otherwise sends the
+//                            browser back with `login_required`. The ID token's `sub` is the same identifier
+//                            as in the grant's tokens and grant status.
 // - GET  /jwks.json        : the AS signing key.
 import express from "express";
 import { randomUUID, createHash } from "node:crypto";
 import { SignJWT, calculateJwkThumbprint, createLocalJWKSet, decodeJwt, decodeProtectedHeader, exportJWK, generateKeyPair, importJWK, jwtVerify, type JWK } from "jose";
 import * as z from "zod/v4";
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
-import { EventsExtension, type WebhookSender } from "@modelcontextprotocol/server/ext/events";
+import { EventsExtension, InMemoryWebhookSubscriptionStore, type WebhookSender } from "@modelcontextprotocol/server/ext/events";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import type { AutoAcceptConditions } from "./policy.ts";
 import { tokenClock } from "./clock.ts";
@@ -156,6 +163,11 @@ export interface AuthServerControls {
   setGrantStatusDown(down: boolean): void;
   /** Test hook: behave like a stock CIBA AS with no cancel endpoint (SPEC §5.5). */
   setCancelSupported(supported: boolean): void;
+  /**
+   * Test hook, SPEC §7.3 (v10): the AS loses its grant-change subscriptions without a word (a restart with
+   * an in-memory store), so it sends nothing more. The site notices at its next refresh.
+   */
+  loseFeedSubscriptions(): Promise<void>;
 }
 
 type ConfirmStatus = "pending" | "approved" | "denied" | "cancelled";
@@ -257,6 +269,13 @@ export async function createAuthServer(opts: AuthServerOptions) {
       token_endpoint: `${opts.issuer}/oauth/token`,
       revocation_endpoint: `${opts.issuer}/oauth/revoke`,
       introspection_endpoint: `${opts.issuer}/oauth/introspect`,
+      // SPEC §5.1 (v10): OpenID Connect for the site's approval page, with a requested `sub` value.
+      authorization_endpoint: `${opts.issuer}/oauth/authorize`,
+      response_types_supported: ["code"],
+      scopes_supported: ["openid"],
+      subject_types_supported: ["public"],
+      id_token_signing_alg_values_supported: ["EdDSA"],
+      claims_parameter_supported: true,
       agent_policy_grant_status_endpoint: `${opts.issuer}/oauth/grant-status`, // SPEC §7
       agent_policy_grant_max_age: grantMaxAgeS, // SPEC §7 (v8)
       // SPEC §7.3 (v9): the grant-change feed, an MCP server with the Events extension.
@@ -265,7 +284,7 @@ export async function createAuthServer(opts: AuthServerOptions) {
       ...(cancelSupported ? { agent_policy_backchannel_cancel_endpoint: `${opts.issuer}/bc-cancel` } : {}), // SPEC §5.5 (v8)
       jwks_uri: `${opts.issuer}/jwks.json`,
       authorization_details_types_supported: ["agent-policy", "agent-policy-confirmation"],
-      grant_types_supported: ["refresh_token", "urn:openid:params:grant-type:ciba", ...(opts.grantEvents ? ["client_credentials"] : [])],
+      grant_types_supported: ["authorization_code", "refresh_token", "urn:openid:params:grant-type:ciba", ...(opts.grantEvents ? ["client_credentials"] : [])],
       dpop_signing_alg_values_supported: ["EdDSA"],
       token_endpoint_auth_methods_supported: ["private_key_jwt", "none"],
       client_id_metadata_document_supported: true,
@@ -320,6 +339,25 @@ export async function createAuthServer(opts: AuthServerOptions) {
         .sign(privateKey);
       return void res.json({ access_token, token_type: "Bearer", expires_in: 600 });
     }
+    if (grant_type === "authorization_code") {
+      // SPEC §5.1 (v10): the site's approval page exchanges the code for an ID token, as its client.
+      const client = await authenticateClient(req.body);
+      const c = codes.get(String(req.body?.code ?? ""));
+      codes.delete(String(req.body?.code ?? ""));
+      if (!client) return void invalidClient(res);
+      if (!c || c.clientId !== client || c.redirectUri !== String(req.body?.redirect_uri ?? "") || c.exp < Date.now()) {
+        return void res.status(400).json({ error: "invalid_grant" });
+      }
+      const id_token = await new SignJWT({ ...(c.nonce ? { nonce: c.nonce } : {}), auth_time: Math.floor(c.authTime / 1000) })
+        .setProtectedHeader({ alg: "EdDSA", kid: publicJwk.kid, typ: "JWT" })
+        .setIssuer(opts.issuer)
+        .setSubject(c.sub) // the same identifier as in the grant's tokens and grant status
+        .setAudience(client)
+        .setIssuedAt()
+        .setExpirationTime("5m")
+        .sign(privateKey);
+      return void res.json({ id_token, token_type: "Bearer" });
+    }
     if (grant_type === "refresh_token") {
       // SPEC §3.4: the refresh token is bound to the agent key, so a stolen one is useless without it.
       const presented = String(refresh_token ?? "");
@@ -362,6 +400,45 @@ export async function createAuthServer(opts: AuthServerOptions) {
     if (offline_access === true) g.refreshToken = `rt_${randomUUID()}`;
     grants.set(g.id, g);
     res.json({ access_token: await mint(g), token_type: "Bearer", expires_in: 900, grant_id: g.id, authorization_details: details, ...(g.refreshToken ? { refresh_token: g.refreshToken } : {}) });
+  });
+
+  // SPEC §5.1 (v10): OpenID Connect authorization endpoint, for a site's approval page. The client is a
+  // Client ID Metadata Document (SPEC §5.5), and `redirect_uri` must be one it lists. The person is whoever
+  // is signed in at this AS (stand-in: `x-demo-person`). With `claims.id_token.sub.value`, the AS answers
+  // only if that is the person signed in (OIDC Core §5.5.1), and otherwise `login_required`.
+  const codes = new Map<string, { clientId: string; redirectUri: string; sub: string; nonce?: string; exp: number; authTime: number }>();
+  app.get("/oauth/authorize", async (req, res) => {
+    const q = req.query as Record<string, string | undefined>;
+    const clientId = String(q.client_id ?? "");
+    let doc: { client_id?: string; redirect_uris?: string[] } | undefined;
+    try {
+      const u = new URL(clientId);
+      const loopback = u.hostname === "localhost" || /^127\.\d+\.\d+\.\d+$/.test(u.hostname);
+      if (u.protocol === "https:" || (u.protocol === "http:" && loopback && opts.allowLoopbackHttpClientIds)) doc = (await (await doFetch(clientId)).json()) as typeof doc;
+    } catch {
+      doc = undefined;
+    }
+    const redirectUri = String(q.redirect_uri ?? "");
+    if (!doc || doc.client_id !== clientId || !doc.redirect_uris?.includes(redirectUri)) return void res.status(400).json({ error: "invalid_request", error_description: "unknown client_id or redirect_uri" });
+    const back = (params: Record<string, string>) => {
+      const u = new URL(redirectUri);
+      for (const [k, v] of Object.entries({ ...params, ...(q.state ? { state: q.state } : {}) })) u.searchParams.set(k, v);
+      res.redirect(302, u.href);
+    };
+    if (q.response_type !== "code" || !String(q.scope ?? "").split(" ").includes("openid")) return void back({ error: "invalid_request" });
+    const person = req.get("x-demo-person");
+    if (!person) return void back({ error: "login_required" }); // a real AS shows its sign-in page here
+    let wanted: string | undefined;
+    try {
+      wanted = q.claims ? JSON.parse(q.claims)?.id_token?.sub?.value : undefined;
+    } catch {
+      return void back({ error: "invalid_request" });
+    }
+    // OIDC Core §5.5.1: a requested sub value gets a positive answer only for that person.
+    if (wanted !== undefined && wanted !== person) return void back({ error: "login_required", error_description: "the person signed in here is not the one asked for" });
+    const code = randomUUID();
+    codes.set(code, { clientId, redirectUri, sub: person, nonce: q.nonce, exp: Date.now() + 60_000, authTime: Date.now() });
+    back({ code });
   });
 
   // RFC 7009. Anyone holding the token may revoke it: presenting it can only remove access.
@@ -422,8 +499,8 @@ export async function createAuthServer(opts: AuthServerOptions) {
       res.json({ active: false });
       return;
     }
-    // v9: the answer says how long it may be relied on, so a site need not refetch metadata to learn it.
-    res.json({ active: true, grant_id: g.id, sub: g.sub, act: { sub: g.agent }, cnf: { jkt: g.jkt }, resource: g.resource, authorization_details: g.details, max_age: grantMaxAgeS });
+    // v10: no per-answer max_age (v9 had one); `agent_policy_grant_max_age` in the metadata is the one place.
+    res.json({ active: true, grant_id: g.id, sub: g.sub, act: { sub: g.agent }, cnf: { jkt: g.jkt }, resource: g.resource, authorization_details: g.details });
   });
 
   // CIBA-shaped back channel (OpenID CIBA §7.1, heavily simplified: no client registration or
@@ -500,10 +577,12 @@ export async function createAuthServer(opts: AuthServerOptions) {
       return { error: "connection_refused" };
     }
   };
+  const feedStore = new InMemoryWebhookSubscriptionStore();
   const grantEvents = feed
     ? new EventsExtension({
         webhookTtlMs: 60 * 60_000,
         webhookSender: sender,
+        webhookStore: feedStore,
         webhookRetryDelaysMs: [50, 200, 800],
         trustedOrigins: feed.trustedOrigins ?? [],
         getPrincipal: (ctx) => (ctx.http?.authInfo?.extra?.client as string | undefined) ?? null,
@@ -526,7 +605,7 @@ export async function createAuthServer(opts: AuthServerOptions) {
     return p;
   }
   if (grantEvents) {
-    const mcp = toNodeHandler(createMcpHandler(() => new McpServer({ name: `${opts.name} grant events`, version: "0.10.0" }, { extensions: [grantEvents] }), { legacy: "reject" }));
+    const mcp = toNodeHandler(createMcpHandler(() => new McpServer({ name: `${opts.name} grant events`, version: "0.11.0" }, { extensions: [grantEvents] }), { legacy: "reject" }));
     app.all("/agent-policy/mcp", async (req, res) => {
       try {
         const token = (req.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
@@ -555,6 +634,11 @@ export async function createAuthServer(opts: AuthServerOptions) {
     },
     setCancelSupported(supported) {
       cancelSupported = supported;
+    },
+    async loseFeedSubscriptions() {
+      const ids: string[] = [];
+      for await (const r of feedStore.listByName(GRANT_CHANGED_EVENT)) ids.push(r.id);
+      for (const id of ids) await feedStore.delete(id);
     },
   };
   return Object.assign(app, { controls, settled: async () => {

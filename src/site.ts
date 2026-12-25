@@ -10,7 +10,7 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { generateWebhookSecret, verifyWebhookRequest } from "@modelcontextprotocol/client/ext/events";
 import { SubscribeEventsResultSchema } from "@modelcontextprotocol/core/ext/events";
-import { SignJWT, createRemoteJWKSet, importJWK, type JWK } from "jose";
+import { SignJWT, createRemoteJWKSet, importJWK, jwtVerify, type JWK } from "jose";
 import { randomUUID } from "node:crypto";
 import { EXTENSION_ID, EXTENSION_REVISION, buildPolicy, isoDuration, type AgentPolicy, type OfferFacts } from "./policy.ts";
 import { Gateway, type GrantSeen, type TrustedIssuer } from "./gateway.ts";
@@ -18,6 +18,7 @@ import { convert, createMcpServer, describe, FLIGHTS, quote, Store, type Flight 
 import { generateAgentKey, sha256Hex } from "./keys.ts";
 import { createSiteEvents, type Attempt, type DeliveryResult, type SiteEvent } from "./events.ts";
 import { GRANT_CHANGED_EVENT, GRANT_EVENTS_MAX_AGE_S } from "./auth-server.ts";
+import { tokenClock } from "./clock.ts";
 import { AGENTS_JSON_PATH, AGENTS_TXT_PATH, buildAgentsJson, renderAgentsTxt, type AgentsJson, type ToolInfo } from "./agents-txt.ts";
 
 const IMG_DIR = fileURLToPath(new URL("../public/img/", import.meta.url));
@@ -97,8 +98,10 @@ export interface SiteOptions {
   onDeliveryAttempt?: (a: Attempt, nextDelayMs?: number) => void;
   /** SPEC §7.3 (v9): subscribe to each AS's grant-change feed, where it has one (default true). */
   grantEvents?: boolean;
-  /** SPEC §5.2 (MAY): hold a retry whose confirmation is pending (default 0). */
-  retryHoldMs?: number;
+  /** SPEC §5.3 (v10): `retry_after` on a pending ask, in seconds (default 1). */
+  retryAfterS?: number;
+  /** SPEC §11.1 (v10): the lifetime the site grants an agent's webhook subscription (default a year). */
+  subscriptionTtlMs?: number;
   /** Told of each grant-change event the site receives (the demo prints them). */
   onGrantChanged?: (e: { grant_id: string; change: string; changed_at: string }, issuer: string) => void;
   /** SPEC §3.2 (MAY): how often, per IP address, an unverified request may make the gateway fetch a key directory. */
@@ -111,6 +114,12 @@ export interface SiteOptions {
 
 /** The path of the site's Client ID Metadata Document: its client_id at every AS (SPEC §5.5, §7). */
 export const CLIENT_METADATA_PATH = "/.well-known/oauth-client.json";
+
+/**
+ * SPEC §7.3 (v10): the site refreshes its grant-change subscription at least this often, and counts the
+ * feed as live only until this long after the last refresh that found the subscription in place.
+ */
+export const GRANT_FEED_REFRESH_S = 60;
 
 /** SPEC §5.5, §7: calls the site makes to an AS as an authenticated client (private_key_jwt, RFC 7523). */
 export type ClientPost = (issuer: string, path: string, body: Record<string, unknown>) => Promise<any>;
@@ -145,7 +154,7 @@ async function makeClient(clientId: string): Promise<{ post: ClientPost; jwk: JW
 /** v9 (SPEC §7): how long the site keeps an AS's RFC 8414 metadata before fetching it again. */
 const METADATA_MAX_AGE_MS = 300_000;
 
-function trustedIssuer(issuer: string, post: ClientPost, feed: { live: Set<string> }): TrustedIssuer & { metadata: () => Promise<Record<string, unknown>> } {
+function trustedIssuer(issuer: string, post: ClientPost, feed: { isLive: (issuer: string) => boolean }): TrustedIssuer & { metadata: () => Promise<Record<string, unknown>> } {
   let metadata: { at: number; doc: Promise<Record<string, unknown>> } | undefined;
   const meta = () => {
     if (!metadata || Date.now() - metadata.at > METADATA_MAX_AGE_MS) {
@@ -165,10 +174,11 @@ function trustedIssuer(issuer: string, post: ClientPost, feed: { live: Set<strin
       return r;
     },
     // SPEC §7: how long an answer about a grant may be relied on (at most 60 s; 60 if not given). v9 (§7.3):
-    // while the site's grant-change subscription at this AS is live, the AS's longer events max-age.
+    // while the site's grant-change subscription at this AS is live, the AS's longer events max-age. v10:
+    // live means refreshed in the last minute and found in place, so a feed that dies silently is noticed.
     grantMaxAgeS: async () => {
       const m = await meta();
-      if (feed.live.has(issuer) && typeof m.agent_policy_grant_events_max_age === "number") return Math.min(GRANT_EVENTS_MAX_AGE_S, Math.max(0, m.agent_policy_grant_events_max_age));
+      if (feed.isLive(issuer) && typeof m.agent_policy_grant_events_max_age === "number") return Math.min(GRANT_EVENTS_MAX_AGE_S, Math.max(0, m.agent_policy_grant_events_max_age));
       const v = m.agent_policy_grant_max_age;
       return Math.min(60, Math.max(0, typeof v === "number" ? v : 60));
     },
@@ -217,18 +227,48 @@ export async function createSite(opts: SiteOptions) {
   };
   /** Grants seen in verified tokens, and which types the person allowed (SPEC §11.1). */
   const grants = new Map<string, GrantSeen>();
-  /** SPEC §7.3 (v9): the ASes whose grant-change feed this site is subscribed to, with no gap since. */
-  const feed = { live: new Set<string>() };
+  /**
+   * SPEC §7.3 (v10): per AS, until when (token clock) the grant-change feed counts as live: a minute after
+   * the last refresh that found the subscription in place. A `terminated`, or no refresh, ends it.
+   */
+  const liveUntil = new Map<string, number>();
+  const feed = { liveUntil, isLive: (issuer: string) => (liveUntil.get(issuer) ?? -Infinity) > tokenClock.now() };
   const issuers = [opts.origin, ...opts.externalIssuers].map((i) => trustedIssuer(i, client.post, feed));
 
   // SPEC §11 (v9): the Events extension, one emit-only type per event type in the policy.
   const base = opts.retryBaseMs ?? 200;
-  const events = createSiteEvents({ policy, fetch: netFetch, retryDelaysMs: [base, base * 2, base * 4, base * 8], onAttempt: opts.onDeliveryAttempt });
+  const events = createSiteEvents({ policy, fetch: netFetch, retryDelaysMs: [base, base * 2, base * 4, base * 8], onAttempt: opts.onDeliveryAttempt, ttlMs: opts.subscriptionTtlMs });
+
+  /**
+   * SPEC §5.1 (v10): who is signed in on the approval page. The person signs in with OpenID Connect at the
+   * grant's issuer, where the site is already a registered client (§5.5), asking for an ID token for the
+   * grant's `sub` (`claims`, OIDC Core §5.5.1). The site keeps the session in a cookie.
+   */
+  const callbackUrl = `${opts.origin}/approve/callback`;
+  const sessions = new Map<string, { iss: string; sub: string }>();
+  const signIns = new Map<string, { iss: string; sub: string; nonce: string; returnTo: string }>();
+  const cookie = (req: express.Request, name: string) =>
+    (req.get("cookie") ?? "").split(/;\s*/).map((kv) => kv.split("=")).find(([k]) => k === name)?.[1];
+  const approvalSession = {
+    who: (req: express.Request) => sessions.get(cookie(req, "ap_session") ?? ""),
+    signIn: async (_req: express.Request, res: express.Response, c: { iss: string; sub: string; returnTo: string }) => {
+      const iss = issuers.find((i) => i.issuer === c.iss);
+      const endpoint = iss && (await iss.metadata()).authorization_endpoint;
+      if (typeof endpoint !== "string") return void res.status(401).json({ error: "sign_in", detail: `${c.iss} offers no OpenID Connect sign-in` });
+      const state = randomUUID();
+      const nonce = randomUUID();
+      signIns.set(state, { ...c, nonce });
+      const u = new URL(endpoint);
+      for (const [k, v] of Object.entries({ response_type: "code", client_id: clientId, redirect_uri: callbackUrl, scope: "openid", state, nonce, claims: JSON.stringify({ id_token: { sub: { value: c.sub } } }) })) u.searchParams.set(k, v);
+      res.redirect(302, u.href);
+    },
+  };
 
   const gateway = new Gateway({
     policy,
     issuers,
-    retryHoldMs: opts.retryHoldMs,
+    retryAfterS: opts.retryAfterS,
+    approvalSession,
     onRevoke: async (grantId) => void (await events.terminate(grantId, "the person revoked this grant")),
     directoryFetchRate: opts.directoryFetchRate,
     directoryRefetchMs: opts.directoryRefetchMs,
@@ -379,46 +419,65 @@ export async function createSite(opts: SiteOptions) {
   const agentsTxt = { json: agentsJson as AgentsJson, override: undefined as AgentsJson | undefined };
 
   /**
-   * SPEC §7.3 (v9): subscribe, by webhook, to the grant-change feed of every AS that has one. The site is an
-   * MCP client of the AS here, authenticated with a client_credentials token (private_key_jwt).
+   * SPEC §7.3: subscribe, by webhook, to the grant-change feed of every AS that has one. The site is an MCP
+   * client of the AS here, authenticated with a client_credentials token (private_key_jwt, scope
+   * `agent_policy.grant_events`). v10: the site refreshes the subscription at least once a minute (the same
+   * `events/subscribe`), and the feed is live only until a minute after the last refresh that found it in
+   * place. An AS that lost the subscription creates it again, and so challenges the endpoint again: that is a
+   * gap, and every kept answer from that AS is dropped.
    */
   const grantFeedSecrets = new Map<string, string[]>();
   const pendingSecrets = new Set<string>();
   const grantFeedUrl = `${opts.origin}/agent-policy/grant-events`;
-  async function subscribeGrantEvents() {
-    for (const iss of issuers) {
-      const m = await iss.metadata();
-      const endpoint = m.agent_policy_grant_events_endpoint;
-      if (typeof endpoint !== "string") continue;
-      let token: string | undefined;
-      const authed: typeof fetch = async (input, init) => {
-        token ??= (await client.post(iss.issuer, "/oauth/token", { grant_type: "client_credentials" })).access_token;
-        const headers = new Headers(init?.headers);
-        headers.set("authorization", `Bearer ${token}`);
-        return fetch(input, { ...init, headers });
-      };
-      const mcp = new Client({ name: `${policy.site.name} grant feed`, version: "0.10.0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
-      await mcp.connect(new StreamableHTTPClientTransport(new URL(endpoint), { fetch: authed }));
-      const secret = generateWebhookSecret();
-      pendingSecrets.add(secret);
+  const feedIssuer = new Map<string, string>();
+  /** Endpoint challenges seen, per subscription id: a challenge on a refresh means the AS lost it. */
+  const challenges = new Map<string, number>();
+  const feedSubs = new Map<string, { endpoint: string; secret: string; id?: string }>();
+  async function subscribeGrantFeed(iss: (typeof issuers)[number]): Promise<"subscribed" | "refreshed" | "recreated" | "none"> {
+    const known = feedSubs.get(iss.issuer);
+    const endpoint = known?.endpoint ?? (await iss.metadata()).agent_policy_grant_events_endpoint;
+    if (typeof endpoint !== "string") return "none";
+    const secret = known?.secret ?? generateWebhookSecret();
+    const { access_token } = await client.post(iss.issuer, "/oauth/token", { grant_type: "client_credentials", scope: "agent_policy.grant_events" });
+    const authed: typeof fetch = (input, init) => {
+      const headers = new Headers(init?.headers);
+      headers.set("authorization", `Bearer ${access_token}`);
+      return fetch(input, { ...init, headers });
+    };
+    const mcp = new Client({ name: `${policy.site.name} grant feed`, version: "0.11.0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
+    await mcp.connect(new StreamableHTTPClientTransport(new URL(endpoint), { fetch: authed }));
+    const before = known?.id ? (challenges.get(known.id) ?? 0) : 0;
+    pendingSecrets.add(secret);
+    try {
       const sub = await mcp.request(
         { method: "events/subscribe", params: { name: GRANT_CHANGED_EVENT, arguments: {}, delivery: { mode: "webhook", url: grantFeedUrl, secret } } } as any,
         SubscribeEventsResultSchema,
       );
-      pendingSecrets.delete(secret);
       grantFeedSecrets.set(sub.id, [secret]);
       feedIssuer.set(sub.id, iss.issuer);
-      feed.live.add(iss.issuer);
+      feedSubs.set(iss.issuer, { endpoint, secret, id: sub.id });
+      const recreated = !!known?.id && (challenges.get(sub.id) ?? 0) > before;
+      if (recreated) gateway.dropAnswers(iss.issuer); // changes may have been missed while it was gone
+      liveUntil.set(iss.issuer, tokenClock.now() + GRANT_FEED_REFRESH_S * 1000);
+      return known?.id ? (recreated ? "recreated" : "refreshed") : "subscribed";
+    } finally {
+      pendingSecrets.delete(secret);
       await mcp.close();
     }
   }
-  const feedIssuer = new Map<string, string>();
+  /** SPEC §7.3 (v10): refresh every feed subscription (the site does this every 30 s; tests call it). */
+  async function refreshGrantFeeds() {
+    const out: Record<string, string> = {};
+    for (const iss of issuers) out[iss.issuer] = await subscribeGrantFeed(iss).catch((e) => `failed: ${(e as Error).message}`);
+    return out;
+  }
 
   const app = express();
   // SPEC §7.3 (v9): the AS's signed grant-change webhooks (Standard Webhooks, checked by the SDK).
   app.post("/agent-policy/grant-events", express.raw({ type: "*/*" }), async (req, res) => {
     const request = new Request(grantFeedUrl, { method: "POST", headers: req.headers as Record<string, string>, body: req.body instanceof Buffer ? req.body : Buffer.alloc(0) });
     const v = await verifyWebhookRequest(request, { forSubscription: (id) => grantFeedSecrets.get(id), pending: () => pendingSecrets });
+    if (v.kind === "verification") challenges.set(v.subscriptionId, (challenges.get(v.subscriptionId) ?? 0) + 1);
     if (v.kind === "event") {
       const e = v.event.data as { grant_id: string; change: string; changed_at: string };
       gateway.grantChanged(e.grant_id, Date.parse(e.changed_at));
@@ -430,7 +489,7 @@ export async function createSite(opts: SiteOptions) {
       const iss = feedIssuer.get(v.subscriptionId);
       if (iss) {
         gateway.dropAnswers(iss);
-        if (v.kind === "terminated") feed.live.delete(iss);
+        if (v.kind === "terminated") liveUntil.delete(iss);
       }
     }
     const r = "response" in v && v.response ? v.response : new Response(null, { status: 200 });
@@ -447,7 +506,10 @@ export async function createSite(opts: SiteOptions) {
       client_name: policy.site.name,
       client_uri: opts.origin,
       token_endpoint_auth_method: "private_key_jwt",
-      grant_types: ["urn:openid:params:grant-type:ciba"],
+      // SPEC §5.1 (v10): the approval page signs the person in with OpenID Connect, as this same client.
+      redirect_uris: [callbackUrl],
+      response_types: ["code"],
+      grant_types: ["authorization_code", "urn:openid:params:grant-type:ciba", "client_credentials"],
       backchannel_token_delivery_mode: "poll",
       jwks: { keys: [client.jwk] },
     });
@@ -480,8 +542,29 @@ export async function createSite(opts: SiteOptions) {
   app.get("/agent-terms", (_req, res) => {
     res.type("text").send("Example Air agent terms: demo only.");
   });
-  // SPEC §5.1 (v9): the approval page a URL-mode elicitation opens. The person signs in here (the demo
-  // stands in for the session with an `x-demo-person` header) and must be the person the request is for.
+  // SPEC §5.1 (v10): back from signing in at the grant's issuer (OpenID Connect). The ID token must come
+  // from that issuer, for this client, with this sign-in's nonce, and name the grant's `sub`.
+  app.get("/approve/callback", async (req, res) => {
+    const q = req.query as Record<string, string | undefined>;
+    const st = signIns.get(String(q.state ?? ""));
+    signIns.delete(String(q.state ?? ""));
+    if (!st) return void res.status(400).json({ error: "unknown_state" });
+    if (q.error) return void res.status(403).json({ error: "wrong_person", detail: `${st.iss} did not sign in the person this request is for (${q.error})` });
+    try {
+      const iss = issuers.find((i) => i.issuer === st.iss)!;
+      const r = await client.post(st.iss, "/oauth/token", { grant_type: "authorization_code", code: q.code, redirect_uri: callbackUrl });
+      const { payload } = await jwtVerify(String(r.id_token), iss.keys, { issuer: st.iss, audience: clientId });
+      if (payload.nonce !== st.nonce) throw new Error("nonce");
+      if (payload.sub !== st.sub) return void res.status(403).json({ error: "wrong_person", detail: "This request is for someone else." });
+      const sid = randomUUID();
+      sessions.set(sid, { iss: st.iss, sub: st.sub });
+      res.set("set-cookie", `ap_session=${sid}; HttpOnly; SameSite=Lax; Path=/approve`).redirect(302, st.returnTo);
+    } catch (e) {
+      res.status(401).json({ error: "sign_in_failed", detail: (e as Error).message });
+    }
+  });
+  // SPEC §5.1: the approval page a URL-mode elicitation opens. The person must be signed in (above) as the
+  // person the request is for.
   app.get("/approve/:id", gateway.approvalPage());
   app.post("/approve/:id", gateway.approvalPage());
   app.post("/agent-policy/revoke", gateway.revokeHandler());
@@ -494,9 +577,14 @@ export async function createSite(opts: SiteOptions) {
   app.use(opts.memberAuth);
 
   // After the server listens (the AS checks the webhook URL with a challenge): the stack calls `start`.
+  let timer: ReturnType<typeof setInterval> | undefined;
   const start = async () => {
-    if (opts.grantEvents !== false) await subscribeGrantEvents();
+    if (opts.grantEvents === false) return;
+    await refreshGrantFeeds();
+    timer = setInterval(() => void refreshGrantFeeds(), (GRANT_FEED_REFRESH_S * 1000) / 2);
+    timer.unref();
   };
+  const stop = () => clearInterval(timer);
 
-  return { app, start, policy, gateway, store, grants, events, feed, publish, disrupt, cancelFlight, clientId, clientPost: client.post, agentsTxt, tools };
+  return { app, start, stop, refreshGrantFeeds, policy, gateway, store, grants, events, feed, publish, disrupt, cancelFlight, clientId, clientPost: client.post, agentsTxt, tools };
 }
