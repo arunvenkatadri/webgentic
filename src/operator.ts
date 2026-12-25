@@ -7,7 +7,7 @@
 // (`close`). The URL is unguessable and is the only routing: a POST to it goes to the one agent instance
 // that holds that grant, which checks the Standard Webhooks signature with the secret it chose for that
 // subscription before it trusts anything. Each receiver has its own host name (`<id>.inbox.<operator>`):
-// the Events extension limits endpoint challenges per destination host. A closed receiver answers 410
+// the Events extension says endpoint challenges SHOULD be rate-limited per destination host. A closed receiver answers 410
 // Gone; an id that never existed answers 404.
 import express from "express";
 import { randomBytes } from "node:crypto";

@@ -4,6 +4,27 @@
 
 **2026-12-25: renamed.** The project, formerly "Agent Policy" (and the repository, formerly `webgentic`), is now called Allenwrench. No technical change: SPEC.md is still v11, `agent-policy/0.12`, and every wire name (`/.well-known/agent-policy.json`, the `Agent-Policy-*` headers, `agent_policy_refusal`, the `agent-policy` authorization_details type, the JWT `typ`, the extension identifier) is unchanged.
 
+## Errata to v11 (2026-12-25)
+A check of SPEC.md §5.6 and §11.6 against the MCP sources (the 2025-11-25 and 2026-07-28 elicitation pages, the 2026-07-28 changelog, MRTR and Basic Protocol pages, SEP-1036, SEP-3415 and `ext-events` `specification/beta/events/events.mdx`) found statements about MCP that were wrong or overstated. They are corrected below. These are corrections of fact: SPEC.md stays v11, `agent-policy/0.12`, frozen; no rule of the profile changed, and the demo and tests are unchanged.
+
+| # | where | v11 said | corrected to |
+|---|---|---|---|
+| 1 | §5.6 item 1, OPEN-QUESTIONS Q2 | MRTR has no "still pending" result | A server can answer a retry with another `InputRequiredResult`; what is missing is a completion notification (removed in 2026-07-28), a dedicated pending status and a retry-after hint |
+| 2 | §5.6 item 2 | "`-32042` has room only for `elicitations`" | The spec requires the `elicitations` list and restricts no other `data` key. Dropping other keys is SDK behaviour: `@modelcontextprotocol/client` 2.6.0 (`ProtocolError.fromError`) keeps only `{ elicitations }`. Also: `-32042` is 2025-11-25 only, and 2026-07-28 implementations MUST NOT emit it |
+| 3 | §5.6 item 4, OPEN-QUESTIONS Q4 | SEP-1036 doesn't say how to check the person | No field names the intended user, but the spec gives a mechanism for web-reachable servers (the page's session cookie, its subject compared with the `sub` from the server's AS) and tells others to "use a different mechanism" |
+| 4 | §5.6 item 7 | "Nothing binds an elicitation to the request it is for" | Servers MUST bind elicitation requests to client and user identity, and MRTR requires an integrity-protected `requestState` and recommends binding principal, expiry and the originating request in it; what is left to each server is the format, any key binding and single use |
+| 5 | §5.6 item 8, §9 | "URL elicitation allows only https URLs" | The spec requires a valid URL and says servers SHOULD use https outside development; SEP-1036's security section says only https. This profile's https requirement (§9) is unchanged and is now stated as its own |
+| 6 | §11.6 item 1, §11.1 | "A subscription's life is not tied to an authorization grant", and no expiry "departs from SEP-3415's guidance" | SEP-3415 ends a subscription when the principal's access is revoked and says a server SHOULD periodically re-verify permissions, terminating with the mode's signal. The gap is that the re-check is a SHOULD with no interval, so nothing bounds deliveries after revocation; the per-delivery grant check tightens it into a MUST with a bound. No expiry is SEP-3415's own option for subscriptions that outlive a day |
+| 7 | §11.6 item 2, §11.1 | (omitted) | A server MAY suspend delivery after repeated failures, and MAY drop a no-expiry subscription after sustained delivery failure; the 24-hour `410` rule makes that a MUST with a bound |
+| 8 | §11.6 item 3, §7.3, OPEN-QUESTIONS Q1 | "No liveness signal for webhook delivery" | No heartbeat for webhooks (keepalive is push-only), but a refresh MAY return `deliveryStatus` (`active`, `lastDeliveryAt`, `lastError`, `throttled`), and a `gap` envelope exists; neither tells a quiet feed from a dead one |
+| 9 | §11.6 item 4 | "SEP guidance: 3 to 5 attempts over 10 to 15 minutes" | The same, stated as the SHOULD it is |
+| 10 | §11.6 item 6, OPEN-QUESTIONS Q5 | ext-server-card#55 "not yet final" | #55 was merged on 2026-11-19; Server Cards are still an experimental extension |
+| 11 | §11.6 item 7 | with no expiry, only subscribing and unsubscribing need a token | Also: SEP-3415 says clients SHOULD still refresh occasionally (for `deliveryStatus` and to resume suspended delivery) |
+| 12 | §11.6 item 8, §11.1, `src/operator.ts` comment | "Endpoint challenges are limited per destination host" | Verification POSTs SHOULD be rate-limited per destination host, and a receiver origin can publish `/.well-known/mcp-webhook-receiver.json` instead of answering challenges |
+| 13 | §11.6 item 9 | emit-only types lose events "and the agent gets a `gap`" | Emit-only types are at-most-once across restarts, and with no replay `truncated` SHOULD be `false`, so there may be no signal at all |
+| 14 | §11.6 item 10 | "the same MCP principal as tools" is not defined | `principal` is defined (the server's canonical identifier for the authenticated subject); which subject it is for an agent acting for many people is left to the server |
+| 15 | §11 | (no status) | SEP-3415 is Final; the extension's specification (`ext-events`) is Beta |
+
 The change tables of earlier drafts, newest first. The current draft's own table ("What changed from v10") is at the top of [SPEC.md](SPEC.md). Section numbers in each table are those of the draft it describes, and the mechanisms it names may since have changed or gone: v9 rebuilt Allenwrench on MCP's URL-mode elicitation and Events extension, so `status_url`, inboxes and the `Agent-Policy-*` headers in the tables before it no longer exist.
 
 ## v10 (agent-policy/0.11): what changed from v9

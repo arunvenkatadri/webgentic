@@ -23,8 +23,9 @@ subscriptions, because the AS challenges the endpoint again. It doesn't catch an
 but whose emitter is broken: refreshes succeed and no event is sent, so for up to
 `agent_policy_grant_events_max_age` (15 minutes) a site keeps answers it should have dropped.
 
-*Why open:* only the Events extension can fix it, with a heartbeat or a refresh result that says when the
-AS last delivered (SPEC §11.6 item 3).
+*Why open:* only the Events extension can fix it. Its heartbeat is for push only, and the optional
+`deliveryStatus` a refresh may return (`lastDeliveryAt` among it) says when the AS last delivered, which
+a quiet feed and a broken emitter share (SPEC §11.6 item 3).
 
 *Leaning:* ship with the bound stated (such a failure is no worse than having no feed and a 15-minute
 max-age), and propose a signed heartbeat to SEP-3415.
@@ -35,8 +36,8 @@ A pending ask carries `retry_after` in our refusal body (SPEC §5.3), so only cl
 extension read it. A stock client retries as it likes, and when its host can't tell that the person is
 back from the page, the person can wait up to `retry_after` after approving.
 
-*Why open:* the fix is a "still pending, retry after N seconds" result in MRTR (SPEC §5.6 item 1), which
-is MCP's to add.
+*Why open:* the fix is a retry-after hint in MRTR (SPEC §5.6 item 1), which is MCP's to add. A server can
+already answer a retry with another `InputRequiredResult`, but nothing in it says when to retry.
 
 *Leaning:* keep `retry_after` until MRTR has one, then use MRTR's and drop ours.
 
@@ -59,8 +60,10 @@ site was already an OAuth client of each AS (CIBA, introspection, grant status);
 and a sign-in for each person, and a person in the middle of a chat with their agent has to sign in at
 their AS on the page. An AS session makes that one tap, but not always.
 
-*Why open:* SEP-1036 asks the server to check who completes the elicitation but doesn't say how when the
-server isn't the person's identity provider (SPEC §5.6 item 4). Every alternative we have looked at
+*Why open:* MCP requires the server to check that the person who completes the elicitation is the one who
+started it. For a web-reachable server it suggests comparing the page's session cookie with the `sub` from
+the server's own AS; otherwise it says only to "use a different mechanism" (SPEC §5.6 item 4). A site whose
+customers come from many ASes has no session of its own at them. Every alternative we have looked at
 either trusts the client, which SEP-1036 rules out, or needs the AS anyway.
 
 *Leaning:* accept it. A person who would rather not sign in on a page can now have approvals come to their
@@ -72,10 +75,11 @@ Events are signed with an HMAC secret the agent chose (SPEC §11.3). That proves
 sent them, but nobody else can check it, because the operator holds the same secret.
 
 *Why open:* SEP-3415's optional asymmetric `v1a` signature would fix it, and it depends on the Server Card
-`extensionsInfo` member, which isn't final (SPEC §11.6 item 6).
+`remotes[].extensionsInfo` member. ext-server-card#55 added it (merged 2026-11-19), but Server Cards are
+still an experimental extension (SPEC §11.6 item 6).
 
-*Leaning:* agents SHOULD verify `v1a` where a site offers it (already in §11.3); make it a MUST once the
-Server Card work is final.
+*Leaning:* agents SHOULD verify `v1a` where a site offers it (already in §11.3); make it a MUST once
+Server Cards are no longer experimental.
 
 ### Q6. Several subscriptions per grant
 
