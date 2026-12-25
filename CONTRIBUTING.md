@@ -1,6 +1,7 @@
 # Contributing
 
-Thanks for helping. This repository holds a **draft spec** ([SPEC.md](SPEC.md)) and a **reference
+Thanks for helping. This repository holds **Allenwrench**, an open standard for what AI agents may do on a website, and for
+whom: a **draft spec** ([SPEC.md](SPEC.md)) and a **reference
 demo** that implements it. Feedback on either is useful.
 
 ## Feedback on the spec

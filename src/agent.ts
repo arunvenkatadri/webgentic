@@ -1,7 +1,7 @@
 // A demo agent. It reads agent-policy.json, finds the authorization servers through the site's protected
 // resource metadata (RFC 9728), signs every request with one Web Bot Auth signature, and talks to the
 // site's MCP server with the official MCP client (SDK v2, protocol 2026-07-28 by default), declaring the
-// Agent Policy extension and URL-mode elicitation. Policy refusals, however they are delivered (HTTP
+// Allenwrench extension and URL-mode elicitation. Policy refusals, however they are delivered (HTTP
 // 401/429, MCP tool result, JSON-RPC error), surface as `PolicyRefused`; so does the site asking the person
 // (an InputRequiredResult with a URL-mode elicitation, or error -32042), as `needs_confirmation`.
 //
@@ -111,7 +111,7 @@ export interface AgentOptions {
   era?: "auto" | "legacy";
   /** Declare URL-mode elicitation (default true). An agent with no screen for its person says no. */
   urlElicitation?: boolean;
-  /** Declare the Agent Policy extension (default true). Off: a stock MCP client. */
+  /** Declare the Allenwrench extension (default true). Off: a stock MCP client. */
   extension?: boolean;
 }
 
@@ -196,7 +196,7 @@ export class Agent implements InboxHandler {
 
   /**
    * fetch() that signs the request: one Web Bot Auth signature (SPEC §3.2). With a person's token it also
-   * covers @method, @target-uri, content-digest and authorization; everything Agent Policy adds to a
+   * covers @method, @target-uri, content-digest and authorization; everything Allenwrench adds to a
    * message is in the body, under content-digest.
    */
   signedFetch = async (input: string | URL | Request, init: RequestInit = {}, retried = false): Promise<Response> => {
@@ -356,7 +356,7 @@ export class Agent implements InboxHandler {
     }
   }
 
-  /** One tools/call, with what Agent Policy puts in the message (SPEC §5.4, §11.4: `_meta`, or MRTR). */
+  /** One tools/call, with what Allenwrench puts in the message (SPEC §5.4, §11.4: `_meta`, or MRTR). */
   private async callOnce(name: string, args: Record<string, unknown>, next: { offer?: string; accept?: string; confirmation?: string; cancel?: boolean; extraMeta?: Record<string, unknown> }) {
     const ours: AgentMeta & Record<string, unknown> = { ...next.extraMeta };
     if (next.offer) ours.offer = next.offer;

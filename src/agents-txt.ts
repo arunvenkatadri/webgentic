@@ -86,7 +86,7 @@ export const capabilityId = (action: string) => action.replace(/_/g, "-");
 
 const WINDOWS: Record<string, AgentsTxtWindow> = { sec: "second", min: "minute", hour: "hour", day: "day" };
 const UNIT: Record<AgentsTxtWindow, string> = { second: "sec", minute: "min", hour: "hour", day: "day" };
-/** `30/min` (Agent Policy §1) as an agents.txt rate (`30/minute`). */
+/** `30/min` (SPEC §1) as an agents.txt rate (`30/minute`). */
 export function toAgentsTxtRate(rate: string): AgentsTxtRate {
   const [n, u] = rate.split("/");
   parseRate(rate); // validates

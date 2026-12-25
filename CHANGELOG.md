@@ -1,6 +1,10 @@
-# Agent Policy: changelog
+# Allenwrench: changelog
 
-The change tables of earlier drafts, newest first. The current draft's own table ("What changed from v10") is at the top of [SPEC.md](SPEC.md). Section numbers in each table are those of the draft it describes, and the mechanisms it names may since have changed or gone: v9 rebuilt Agent Policy on MCP's URL-mode elicitation and Events extension, so `status_url`, inboxes and the `Agent-Policy-*` headers in the tables before it no longer exist.
+*An open standard for what AI agents may do on a website, and for whom.*
+
+**2026-12-25: renamed.** The project, formerly "Agent Policy" (and the repository, formerly `webgentic`), is now called Allenwrench. No technical change: SPEC.md is still v11, `agent-policy/0.12`, and every wire name (`/.well-known/agent-policy.json`, the `Agent-Policy-*` headers, `agent_policy_refusal`, the `agent-policy` authorization_details type, the JWT `typ`, the extension identifier) is unchanged.
+
+The change tables of earlier drafts, newest first. The current draft's own table ("What changed from v10") is at the top of [SPEC.md](SPEC.md). Section numbers in each table are those of the draft it describes, and the mechanisms it names may since have changed or gone: v9 rebuilt Allenwrench on MCP's URL-mode elicitation and Events extension, so `status_url`, inboxes and the `Agent-Policy-*` headers in the tables before it no longer exist.
 
 ## v10 (agent-policy/0.11): what changed from v9
 v10 closed the design gaps building v9 found, mostly by cutting: four mechanisms went (rows 1, 4, 6, 7) and one rule was relaxed (row 3).
@@ -31,7 +35,7 @@ v10 closed the design gaps building v9 found, mostly by cutting: four mechanisms
 | 10 | (v8 feedback 5) A person who tapped "approve" on a card the agent had just cancelled was not told it did nothing | §5.1: on the site's own page the site shows its own outcome. §5.5: for a CIBA card, a late approval makes the site call the cancel endpoint again, and the AS shows "cancelled by the agent, nothing was done" |
 | 11 | (v8 feedback 4) The new-directory cap could be used to keep new operators out | §3.2: the trade-off is stated, and a site SHOULD fetch the operators it lists whatever the cap, so a flood delays only operators it has never seen |
 | 12 | (v8 feedback 6) The spec overstated what `Agent-Policy-Signature` does for stock agents.txt agents | §12.2: it helps only agents that know this spec; the fix is an agents.txt `Auth` value |
-| 13 | Agent Policy was described as something to submit later | §0: it is declared as an MCP extension, advertised by server and client, with fallback rules for clients that don't know it |
+| 13 | Allenwrench was described as something to submit later | §0: it is declared as an MCP extension, advertised by server and client, with fallback rules for clients that don't know it |
 | 14 | The in-band JSON-RPC refusal code `-32040` is in the range MCP reserves (`-32020` to `-32099`) | §6: `-32010`, in the implementation-defined range. New reasons `event_not_allowed`, `confirmation_cancelled` and `offer_chosen`. §4.4: batches are refused, `server/discover` is a lifecycle message, and `events/*` methods have rules in the file (§1) |
 
 ## v8 (agent-policy/0.9): what changed from v7

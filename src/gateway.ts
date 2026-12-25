@@ -1,4 +1,4 @@
-// The Agent Policy gateway: sits in front of the MCP endpoint and enforces agent-policy.json.
+// The Allenwrench gateway: sits in front of the MCP endpoint and enforces agent-policy.json.
 //
 // Per HTTP request (`authenticate`; refusals are HTTP 401/429, SPEC §6). SPEC §4.2 step 1: each request is
 // counted against its rate as soon as the identity it is counted by is verified, and before anything that
@@ -7,7 +7,7 @@
 //   (b) agent    §3.1/§3.2  verify the one Web Bot Auth signature (tag="web-bot-auth"). With a person's
 //                           token it must also cover @method, @target-uri, content-digest and authorization,
 //                           carry a nonce, and last at most 60 s. 30 s of clock skew is allowed. Everything
-//                           Agent Policy adds to a message (v9: `_meta` under the extension id, MRTR
+//                           Allenwrench adds to a message (v9: `_meta` under the extension id, MRTR
 //                           `requestState`) is in the body, so content-digest covers it.
 //   (c) person   §3.3       verify the JWT locally against one of the trusted issuers (`aud` = MCP resource
 //                           URI). Its `authorization_details` is a copy of the grant as of `iat` (§7), and
@@ -644,7 +644,7 @@ export class Gateway {
 
   /**
    * The MCP endpoint: authenticate the HTTP request, read what the client declared and what it put in the
-   * message for Agent Policy, decide, and either answer here or pass the message on to `forward` (the MCP
+   * message for Allenwrench, decide, and either answer here or pass the message on to `forward` (the MCP
    * server). The verified identities go to the server in `req.auth` (`extra`: sub, agent, jkt, grant_id,
    * membership, and the offer's binding price when one was accepted).
    */
@@ -690,7 +690,7 @@ export class Gateway {
     };
   }
 
-  /** SPEC §0 (v9): the client's era and capabilities, and what the message carries for Agent Policy. */
+  /** SPEC §0 (v9): the client's era and capabilities, and what the message carries for Allenwrench. */
   private readMessage(req: Request, caller: Caller, msg: JsonRpcRequest | undefined) {
     const params = msg?.params ?? {};
     const meta = (params._meta ?? {}) as Record<string, any>;
@@ -853,7 +853,7 @@ export class Gateway {
           ...(p.tokenCopy?.events[type] ? { token_out_of_date: true } : {}),
         });
       }
-      if (params.delivery?.mode !== "webhook") throw new Refusal("event_not_allowed", "this site delivers Agent Policy events by webhook only (SPEC §11.1)", { event: type });
+      if (params.delivery?.mode !== "webhook") throw new Refusal("event_not_allowed", "this site delivers Allenwrench events by webhook only (SPEC §11.1)", { event: type });
       return;
     }
     // SPEC §7: write and spend are decided on the person's permissions as they are now: the token's copy,

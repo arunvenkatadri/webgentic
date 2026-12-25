@@ -1,15 +1,15 @@
 {
-  "name": "agent-policy-demo",
+  "name": "allenwrench-demo",
   "version": "0.12.0",
   "private": true,
-  "description": "Reference demo of the Agent Policy draft (agent-policy/0.12)",
+  "description": "Allenwrench: an open standard for what AI agents may do on a website, and for whom. Reference demo of draft v11 (agent-policy/0.12)",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/arunvenkatadri/webgentic.git"
+    "url": "git+https://github.com/arunvenkatadri/allenwrench.git"
   },
-  "homepage": "https://github.com/arunvenkatadri/webgentic#readme",
+  "homepage": "https://github.com/arunvenkatadri/allenwrench#readme",
   "bugs": {
-    "url": "https://github.com/arunvenkatadri/webgentic/issues"
+    "url": "https://github.com/arunvenkatadri/allenwrench/issues"
   },
   "type": "module",
   "scripts": {

@@ -157,7 +157,7 @@ interface Who {
 }
 
 /**
- * `extensions`: the MCP extensions this server advertises (SPEC §0: Agent Policy itself, and the Events
+ * `extensions`: the MCP extensions this server advertises (SPEC §0: Allenwrench itself, and the Events
  * extension for §11). The tools never look at them.
  */
 export function createMcpServer(store: Store, media: { uri: string; index: () => unknown }, extensions: ServerExtension[] = []) {

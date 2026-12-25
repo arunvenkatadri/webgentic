@@ -329,7 +329,7 @@ describe("signatures (SPEC §3.2, §4.2 defaults.unsigned)", () => {
     assert.match(body.detail, /Required component/);
   });
 
-  test("v9: what Agent Policy adds to a message is in `_meta`, so the signature covers it: changing the offer after signing is invalid_signature", async () => {
+  test("v9: what Allenwrench adds to a message is in `_meta`, so the signature covers it: changing the offer after signing is invalid_signature", async () => {
     const agent = await newAgent({ connect: false });
     await agent.requestToken(newUser(), BOOK);
     const { url, init } = await captureSigned(agent, rpc("tools/call", { name: "book_flight", arguments: { flight_id: "EA100" }, _meta: { [EXTENSION_ID]: { offer: "of_aaaaaaaa", accept: "auto" } } }));
@@ -1911,7 +1911,7 @@ describe("agents.txt (SPEC §12)", () => {
     await agent.connect();
     assert.deepEqual((await agent.reconcileAgentsTxt()).conflicts, []);
     assert.equal((await agent.call("search_flights", { from: "SFO", to: "JFK" })).length > 0, true);
-    // agents.txt says nothing about signing or delegation: Agent Policy still governs
+    // agents.txt says nothing about signing or delegation: Allenwrench still governs
     assert.equal(await attempt(() => agent.call("book_flight", { flight_id: "EA100" })), "missing_principal");
   });
 
@@ -2325,7 +2325,7 @@ describe("v9: MCP's own mechanisms (URL elicitation, MRTR, extensions, Events)",
     assert.equal(call.params._meta[EXTENSION_ID].confirmation, asked.confirmation!.proof);
   });
 
-  test("a stock client (no Agent Policy extension, 2025-11-25): after the person approves, the identical retry stands for the proof, once", async () => {
+  test("a stock client (no Allenwrench extension, 2025-11-25): after the person approves, the identical retry stands for the proof, once", async () => {
     const agent = await newAgent({ options: { era: "legacy", extension: false } });
     const user = newUser();
     await agent.requestToken(user, { ...BOOK, limits: { book_flight: { amount: 2000, currency: "USD", per: "day" } } }, stack.authUrl);

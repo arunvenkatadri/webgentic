@@ -1,11 +1,13 @@
-# Agent Policy: open questions
+# Allenwrench: open questions
+
+*An open standard for what AI agents may do on a website, and for whom.*
 
 [SPEC.md](SPEC.md) v11 (`agent-policy/0.12`) is frozen for review. These are the design questions it
 leaves open. Each one gives the problem, why it is still open, and the option we lean towards. None of
 them blocks reading or implementing the draft. Where a question can be settled without changing the
 wire, the spec already says what to do in the meantime.
 
-To comment on one, open an [issue](https://github.com/arunvenkatadri/webgentic/issues) and name it by
+To comment on one, open an [issue](https://github.com/arunvenkatadri/allenwrench/issues) and name it by
 its number (for example "Q4").
 
 **Closed in v11:** one `sub` per person across clients (grant status is now the bridge, SPEC §5.1);
@@ -218,3 +220,21 @@ proposal hasn't been submitted anywhere.
 *Leaning:* propose the policy file, the proof, tiers and offers as an MCP extension, with the gaps in SPEC
 §5.6 and §11.6 raised against SEP-1036 and SEP-3415; take identity, signing and key binding to the IETF
 Web Bot Auth work. Choose the identifier when that is settled.
+
+### Q20. Should the wire identifiers move off "agent-policy"?
+
+The project was renamed Allenwrench on 2026-12-25, but the wire names kept the old one: the policy file
+at `/.well-known/agent-policy.json`, the `agent-policy/0.12` version string, the `Agent-Policy-*` headers,
+`agent_policy_refusal`, the `agent-policy` authorization_details type, the JWT `typ` and the extension
+identifier `io.github.arunvenkatadri/agent-policy`. "Agent Policy" is also the name of two other specs, so
+a reader, or a registry, may take one for the other.
+
+*Why open:* the names describe what they carry, and v11 is frozen. Moving them would touch every part of
+the wire: a new well-known path (and its registration), a new `spec` string and extension `revision`, new
+header, error-member and claim names, a new authorization_details type that every AS would have to accept,
+and a new JWT `typ`, with the demo, its tests and any early implementers changing in step. A clash that
+only confuses readers costs less to explain than to fix; a clash in a registry (well-known URIs,
+authorization_details types) can't be explained away.
+
+*Leaning:* keep the wire names for review, check the well-known and authorization_details registries for
+a real collision, and decide together with Q19's identifier, so that the wire changes at most once.

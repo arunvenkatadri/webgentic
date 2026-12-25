@@ -1,15 +1,19 @@
-# Agent Policy
+# Allenwrench
 
-[![CI](https://github.com/arunvenkatadri/webgentic/actions/workflows/ci.yml/badge.svg)](https://github.com/arunvenkatadri/webgentic/actions/workflows/ci.yml)
+*An open standard for what AI agents may do on a website, and for whom.*
+
+[![CI](https://github.com/arunvenkatadri/allenwrench/actions/workflows/ci.yml/badge.svg)](https://github.com/arunvenkatadri/allenwrench/actions/workflows/ci.yml)
+
+The name: an Allen wrench is a small, plain tool that fits any standard hex socket, whoever made the bolt.
 
 AI agents are starting to book flights, change orders and spend money on websites for people. A site
 today can't tell which agent is calling, which person it acts for, or what that person agreed to, and it
-has no standard way to ask the person before something happens. **Agent Policy** is a draft proposal for
+has no standard way to ask the person before something happens. **Allenwrench** is a draft proposal for
 that. A site publishes one file, `/.well-known/agent-policy.json`, saying what agents may do there. An
 agent signs every request with its own key. The person's token is bound to that key and lists what they
 allowed, and the site checks those permissions as they are now, not as they were when the token was
 issued. When an action needs the person's approval, the site asks them on its own page, and the agent gets
-a single-use proof that covers that exact call. Agent Policy is written as an extension to MCP (the
+a single-use proof that covers that exact call. Allenwrench is written as an extension to MCP (the
 Model Context Protocol) and reuses MCP's own ways of asking the person and of sending events.
 
 ## What it looks like
@@ -63,9 +67,9 @@ sequenceDiagram
 
 ## How it relates to what exists
 
-| | what it is | how Agent Policy uses it |
+| | what it is | how Allenwrench uses it |
 |---|---|---|
-| [MCP](https://modelcontextprotocol.io) | how agents call tools on a server | Agent Policy is an MCP extension. It asks the person through MCP's URL-mode elicitation, and sends events through MCP's Events extension. It adds the policy file, the proof, offers, and the rules for when the person must be asked |
+| [MCP](https://modelcontextprotocol.io) | how agents call tools on a server | Allenwrench is an MCP extension. It asks the person through MCP's URL-mode elicitation, and sends events through MCP's Events extension. It adds the policy file, the proof, offers, and the rules for when the person must be asked |
 | [Web Bot Auth](https://datatracker.ietf.org/wg/webbotauth/about/) | signed HTTP requests from bots (RFC 9421) | every agent request carries one such signature; with a person's token, the signature also covers the token and the request body |
 | [OAuth 2.0](https://oauth.net/2/) and OpenID Connect | tokens and sign-in | the person's token is an OAuth token bound to the agent's key; the site checks the grant behind it and signs the person in on its approval page |
 | [AP2](https://github.com/google-agentic-commerce/AP2) | payment mandates for agents | a mandate can stand in for the token's spending limits |
@@ -78,7 +82,7 @@ runs in memory on localhost with throwaway keys, and nothing touches a real netw
 Node.js 22.7 or later.
 
 ```sh
-git clone https://github.com/arunvenkatadri/webgentic.git && cd webgentic
+git clone https://github.com/arunvenkatadri/allenwrench.git && cd allenwrench
 npm install
 npm run demo
 ```
@@ -115,7 +119,7 @@ out.
 ## Feedback
 
 Feedback on the design is the point of publishing it. Please open an
-[issue](https://github.com/arunvenkatadri/webgentic/issues) and quote the section of SPEC.md it is about.
+[issue](https://github.com/arunvenkatadri/allenwrench/issues) and quote the section of SPEC.md it is about.
 [OPEN-QUESTIONS.md](OPEN-QUESTIONS.md) lists the design questions that are still open, each with the option
 we lean towards; if you are commenting on one of those, name it by its number. See also
 [CONTRIBUTING.md](CONTRIBUTING.md).

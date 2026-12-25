@@ -2,7 +2,7 @@
 
 ## Status: draft, not for production
 
-This repository is a **reference demo for a draft proposal** ([SPEC.md](SPEC.md), `agent-policy/0.12`).
+This repository is the **Allenwrench reference demo for a draft proposal** ([SPEC.md](SPEC.md), `agent-policy/0.12`).
 It exists so that people can read, run and criticise the design. Do not deploy it or copy it into a
 production system:
 

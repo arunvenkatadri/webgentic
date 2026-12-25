@@ -8,7 +8,7 @@
 // The SDK verifies each webhook endpoint with a challenge, signs every POST (Standard Webhooks HMAC with the
 // secret the agent chose), retries, and sends signed `gap` and `terminated` control bodies.
 //
-// What stays Agent Policy's: the event body (`SiteEvent`: binding offers with `hold_until` and `facts`),
+// What stays Allenwrench's: the event body (`SiteEvent`: binding offers with `hold_until` and `facts`),
 // the rule that the site checks the grant before every event, and that revoking the grant ends its
 // subscriptions (`terminated`, Forbidden). v10: the grant, not a TTL, bounds a subscription's life, so the
 // site grants the longest lifetime it can (the SDK can't grant SEP-3415's "no expiry", so a year), and an

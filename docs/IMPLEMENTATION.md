@@ -1,4 +1,4 @@
-# Agent Policy demo: how it is built
+# Allenwrench demo: how it is built
 
 This is the long companion to the [README](../README.md): what the demo does, scene by scene, how its
 parts map onto [SPEC.md](../SPEC.md) (v11, `agent-policy/0.12`), and what it leaves out. The flow in one
@@ -60,8 +60,8 @@ writes on the wire itself:
   same policy, with one `Capability` per action), follows its `Agent-Policy:` line to the policy file, and
   finds the two agree. agents.txt has no delegation, confirmation, limits or events, so from there on the
   policy file is what counts. An unsigned client is refused, and told where the policy file is.
-- **Alice's agent connects** on MCP 2026-07-28. `server/discover` lists the Agent Policy extension (with
-  the policy file's URL) and the Events extension; the agent declares Agent Policy and URL-mode elicitation.
+- **Alice's agent connects** on MCP 2026-07-28. `server/discover` lists the Allenwrench extension (with
+  the policy file's URL) and the Events extension; the agent declares Allenwrench and URL-mode elicitation.
 - **Alice** is a gold member of Example Air Miles. She signs in with Example Air and gives her agent a
   token: it may book (up to $500 a day), change seats, rebook and ask for upgrades. She wants disruptions,
   gate changes and upgrades, and sets two standing rules: rebook without asking if it is the same day, to
@@ -116,6 +116,7 @@ writes on the wire itself:
 Ports and ids change on every run.
 
 ```text
+Allenwrench demo (agent-policy/0.12): an open standard for what AI agents may do on a website, and for whom
 Example Air (and its loyalty sign-in): http://127.0.0.1:50032   Acme ID: http://127.0.0.1:50030   agent operator: https://agents.example-operator.test (served at http://127.0.0.1:50031)
 agent key thumbprint (keyid / cnf.jkt): _E55K_lDTqBqZpGjm2m_lVjFYN4e5T3t3OCD2nJ5IVE
 
@@ -152,7 +153,7 @@ agent key thumbprint (keyid / cnf.jkt): _E55K_lDTqBqZpGjm2m_lVjFYN4e5T3t3OCD2nJ5
    Agent-Policy-Signature: every capability needs a web-bot-auth signature (required=all); a stock parser keeps the line as metadata, as it keeps Agent-Policy
    ✔ same policy (agent-policy/0.12); agents.txt and agent-policy.json agree on every action (0 conflicts). agents.txt can say that requests are signed, but has no delegation, confirmation, spending limits or events: those come from agent-policy.json, which wins
 
-3. Connect to MCP (2026-07-28; one Web Bot Auth signature on every request), declaring the Agent Policy extension
+3. Connect to MCP (2026-07-28; one Web Bot Auth signature on every request), declaring the Allenwrench extension
    era 2026-07-28; server/discover lists extensions: io.github.arunvenkatadri/agent-policy, io.modelcontextprotocol/events
    io.github.arunvenkatadri/agent-policy: {"revision":"0.12","policy":"http://127.0.0.1:50032/.well-known/agent-policy.json"}; the client declared it too, and URL-mode elicitation
    tools/list: search_flights, book_flight, change_seat, request_upgrade, rebook, cancel_booking
@@ -447,7 +448,7 @@ Three servers, each on its own localhost port (`src/stack.ts`):
   (`/approve/{id}`, with its OpenID Connect sign-in at the grant's issuer and `/approve/callback`), the
   revoke endpoint, the receiver for its AS's grant-change webhooks
   (`/agent-policy/grant-events`), and the MCP endpoint (`/mcp`, the SDK's `createMcpHandler`, serving both
-  2026-07-28 and 2025-11-25) behind the gateway (`src/gateway.ts`). The MCP server declares the Agent Policy
+  2026-07-28 and 2025-11-25) behind the gateway (`src/gateway.ts`). The MCP server declares the Allenwrench
   extension and the Events extension; `src/events.ts` wraps the SDK's `EventsExtension` (`publish`,
   `cancelFlight`). It also serves **Example Air's loyalty sign-in** on its own origin, so its issuer is
   `members.issuer`.

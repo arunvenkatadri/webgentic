@@ -1,9 +1,10 @@
-Agent Policy reference demo
+Allenwrench reference demo
+An open standard for what AI agents may do on a website, and for whom.
 Copyright 2026 Arun Venkatadri
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-SPEC.md is a draft proposal (agent-policy/0.8). It is published here so that people can review it
+SPEC.md is a draft proposal (agent-policy/0.12). It is published here so that people can review it
 and implement it; it is not a finished standard.
 
 The illustrations in public/img/ were drawn for this demo by an AI coding agent. They are released

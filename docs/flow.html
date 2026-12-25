@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agent Policy v11: the flow</title>
+<title>Allenwrench v11: the flow</title>
 <style>
   body{margin:0 auto;max-width:960px;padding:16px;background:var(--background,#fff);color:var(--foreground,#171717);font-family:var(--font-sans,system-ui,sans-serif)}
   svg{width:100%;height:auto;display:block}
@@ -25,7 +25,7 @@
   .legend span{display:inline-flex;align-items:center;gap:8px}
   .sw{width:22px;height:12px;border-radius:3px;background:var(--card,#fafafa);display:inline-block}
 </style></head><body>
-<h1 style="font-size:20px;margin:4px 0">Agent Policy (agent-policy/0.12, an MCP extension): one booking, one cancellation</h1>
+<h1 style="font-size:20px;margin:4px 0">Allenwrench (agent-policy/0.12, an MCP extension): one booking, one cancellation</h1>
 <p style="font-size:13px;color:var(--muted-foreground,#666);margin:0 0 12px">Steps 1–10: a gold member's agent books with the person's approval, asked through MCP URL-mode elicitation on the site's own page.
 Steps 11–16: the site sends a cancellation over an MCP Events webhook subscription for this grant; the offers go to the person on one page, and picking one is the approval.
 See <a href="../SPEC.md">SPEC.md</a> and the runnable demo in <a href="../README.md">README.md</a>.</p>

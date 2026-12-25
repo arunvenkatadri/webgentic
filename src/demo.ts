@@ -1,6 +1,6 @@
 // npm run demo [-- --confirm=auto|prompt] [-- --consent=yes|no]
 //
-// An airline day with Agent Policy (agent-policy/0.12, an MCP extension) at Example Air, printing each step.
+// An airline day with Allenwrench (agent-policy/0.12, an MCP extension) at Example Air, printing each step.
 // v11: Acme ID uses pairwise subject identifiers, and grant status is the bridge between the agent's token
 // and the approval page's sign-in; a grant whose agent goes quiet for 30 days lapses for events, and a
 // receiver that answers 410 for a day loses its subscription; a person who wants approvals on their phone
@@ -29,7 +29,7 @@ import { Agent, PolicyRefused, type EventRecord, type RefusalBody } from "./agen
 import type { ConfirmRequest, DisplayChoice } from "./auth-server.ts";
 import type { EventOffer, SiteEvent } from "./events.ts";
 import type { Offer } from "./gateway.ts";
-import { EXTENSION_ID } from "./policy.ts";
+import { EXTENSION_ID, SPEC_VERSION } from "./policy.ts";
 import type { Attempt } from "./events.ts";
 
 const flag = (name: string, dflt: string) =>
@@ -178,6 +178,7 @@ async function main() {
   agent.onUrl = (url) => stack.openApproval(url, agent.person!);
   agent.onEvent = printEvent;
   agent.onAsk = tell;
+  console.log(`${c.bold}Allenwrench demo (${SPEC_VERSION}): an open standard for what AI agents may do on a website, and for whom${c.reset}`);
   console.log(`${c.dim}Example Air (and its loyalty sign-in): ${stack.siteUrl}   Acme ID: ${stack.authUrl}   agent operator: ${stack.operatorUrl} (served at ${stack.operatorLocalUrl})${c.reset}`);
   console.log(`${c.dim}agent key thumbprint (keyid / cnf.jkt): ${key.jkt}${c.reset}`);
 
@@ -219,7 +220,7 @@ async function main() {
     ok(`same policy (${found.policy.spec}); agents.txt and agent-policy.json agree on every action (${rec.conflicts.length} conflicts). agents.txt can say that requests are signed, but has no delegation, confirmation, spending limits or events: those come from agent-policy.json, which wins`);
     await txtAgent.close();
 
-    step("Connect to MCP (2026-07-28; one Web Bot Auth signature on every request), declaring the Agent Policy extension");
+    step("Connect to MCP (2026-07-28; one Web Bot Auth signature on every request), declaring the Allenwrench extension");
     await agent.connect();
     const ext = (agent.mcp.getServerCapabilities() as any)?.extensions ?? {};
     info(`era ${agent.era}; server/discover lists extensions: ${Object.keys(ext).join(", ")}`);

@@ -1,5 +1,5 @@
 // The "Example Air" site: policy file, protected resource metadata, media index, MCP endpoint behind
-// the gateway (advertising the Agent Policy extension and the Events extension, SPEC §0), the approval
+// the gateway (advertising the Allenwrench extension and the Events extension, SPEC §0), the approval
 // page that URL-mode elicitation opens (SPEC §5.1), revoke, the loyalty sign-in (SPEC §10, mounted on the
 // site's own origin), event delivery (SPEC §11), and its subscription to each AS's grant-change feed (§7.3).
 import express, { type Router } from "express";
@@ -208,7 +208,7 @@ function trustedIssuer(issuer: string, post: ClientPost, feed: { isLive: (issuer
 export async function createSite(opts: SiteOptions) {
   const policy = buildPolicy(opts.origin, { unsigned: opts.unsigned });
   /**
-   * SPEC §0 (v9): the Agent Policy extension, advertised in `server/discover` (2026-07-28) and `initialize`
+   * SPEC §0 (v9): the Allenwrench extension, advertised in `server/discover` (2026-07-28) and `initialize`
    * (2025-11-25). Its settings: the revision, and where the policy file is. It adds no methods.
    */
   const agentPolicyExtension: ServerExtension = {
