@@ -28,8 +28,11 @@ async function listen(): Promise<{ server: Server; url: string }> {
 }
 
 export interface StackOptions
-  extends Partial<Pick<AuthServerOptions, "consent" | "approve" | "rotateRefreshTokens" | "withdraw">>,
-    Pick<SiteOptions, "unsigned" | "retryBaseMs" | "onDeliveryAttempt" | "directoryFetchRate" | "directoryRefetchMs" | "newDirectoryRate" | "grantEvents" | "retryAfterS" | "subscriptionTtlMs" | "onGrantChanged"> {}
+  extends Partial<Pick<AuthServerOptions, "consent" | "approve" | "rotateRefreshTokens" | "withdraw" | "eventsIdleLapseS">>,
+    Pick<SiteOptions, "unsigned" | "retryBaseMs" | "onDeliveryAttempt" | "directoryFetchRate" | "directoryRefetchMs" | "newDirectoryRate" | "grantEvents" | "retryAfterS" | "subscriptionTtlMs" | "onGrantChanged"> {
+  /** SPEC §5.1 (v11): Acme ID uses pairwise subject identifiers (the demo turns this on; tests choose). */
+  pairwiseAcme?: boolean;
+}
 
 export async function startStack(opts: StackOptions = {}) {
   const as = await listen();
@@ -39,10 +42,10 @@ export async function startStack(opts: StackOptions = {}) {
   const approve = opts.approve ?? (async () => true);
   const consent = opts.consent ?? true;
   // SPEC §9: the site's client_id is an http loopback URL here, so both ASes are in local-development mode.
-  const local = { allowLoopbackHttpClientIds: true, rotateRefreshTokens: opts.rotateRefreshTokens };
+  const local = { allowLoopbackHttpClientIds: true, rotateRefreshTokens: opts.rotateRefreshTokens, eventsIdleLapseS: opts.eventsIdleLapseS };
   // SPEC §7.3 (v9): Acme ID also offers a grant-change feed (MCP Events); the site's receiver is plain http
   // on a loopback address, allowed for local development (SPEC §9).
-  const acmeAuth = await createAuthServer({ issuer: as.url, name: "Acme ID", consent, approve, withdraw: opts.withdraw, members: ACME_CLAIMS, program: "Example Air Miles", grantMaxAgeS: 60, grantEvents: { trustedOrigins: [site.url] }, ...local });
+  const acmeAuth = await createAuthServer({ issuer: as.url, name: "Acme ID", consent, approve, withdraw: opts.withdraw, members: ACME_CLAIMS, program: "Example Air Miles", grantMaxAgeS: 60, grantEvents: { trustedOrigins: [site.url] }, pairwiseSubjects: opts.pairwiseAcme, ...local });
   const acme = express().use(acmeAuth);
   // SPEC §7 (v8): Example Air's own sign-in is on the site, so the site reads the grant as it is now (max-age
   // 0); Acme ID lets sites rely on an answer for 60 s.

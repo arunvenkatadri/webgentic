@@ -2,7 +2,7 @@
 
 ## Status: draft, not for production
 
-This repository is a **reference demo for a draft proposal** ([SPEC.md](SPEC.md), `agent-policy/0.11`).
+This repository is a **reference demo for a draft proposal** ([SPEC.md](SPEC.md), `agent-policy/0.12`).
 It exists so that people can read, run and criticise the design. Do not deploy it or copy it into a
 production system:
 
@@ -18,9 +18,9 @@ production system:
   accept such a mapping.
 - The approval page's "signed-in person" is a request header the demo sets (`x-demo-person`), a stand-in for a real sign-in session; the site's grant-change webhook URL and its approval page are http on loopback (the AS accepts the webhook only because the demo lists the site in its Events `trustedOrigins`; SPEC §9).
 - Signed key-directory responses, token status lists, refresh-token rotation, AP2 mandates, MCP CIMD and C2PA checks are not
-  implemented (see "Not implemented" in the README).
-- The draft itself is still changing. A security property it claims may not hold yet; the README's
-  "Spec feedback" lists known gaps.
+  implemented (see "Not implemented" in [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)).
+- The draft is frozen for review, not finished. A security property it claims may not hold yet;
+  [OPEN-QUESTIONS.md](OPEN-QUESTIONS.md) lists the known gaps.
 
 ## Reporting a problem
 

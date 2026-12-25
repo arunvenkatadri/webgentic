@@ -4,8 +4,8 @@
 /** SPEC §0 (v9): the MCP extension identifier (a placeholder until the extension has a home). */
 export const EXTENSION_ID = "io.github.arunvenkatadri/agent-policy";
 /** SPEC §0: the `revision` both sides advertise in their extension settings (SEP-3392). */
-export const EXTENSION_REVISION = "0.11";
-export const SPEC_VERSION = "agent-policy/0.11";
+export const EXTENSION_REVISION = "0.12";
+export const SPEC_VERSION = "agent-policy/0.12";
 /** SPEC §0: the MCP Events extension (SEP-3415), which §11 delivers through. */
 export const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
 
@@ -58,6 +58,11 @@ export interface AgentPolicy {
     anonymous_agents: "read-only" | "none";
     /** `new_directories` (SPEC §3.2): key directories this site has not fetched in the last day, counted over all requests. */
     rate: { unsigned: string; anonymous: string; with_principal: string; new_directories: string };
+    /**
+     * SPEC §11.1 (v11): how long a receiver may answer only `410 Gone` before the site ends its subscription
+     * (ISO 8601). Optional; the default, and the most, is PT24H.
+     */
+    gone_after?: string;
   };
   methods: Record<string, Rule>;
   actions: Record<string, Rule>;
@@ -239,6 +244,16 @@ export function minDecisionMs(policy: Pick<AgentPolicy, "events">, eventType: st
   const floor = durationMs(MIN_DECISION_FLOOR);
   const set = policy.events[eventType]?.min_decision;
   return Math.max(floor, set ? durationMs(set) : floor);
+}
+
+/** SPEC §11.1 (v11): the default, and the most, a receiver may answer only 410 before its subscription ends. */
+export const GONE_AFTER_MAX = "PT24H";
+
+/** SPEC §11.1 (v11): `defaults.gone_after`, never more than PT24H (missing: PT24H). */
+export function goneAfterMs(policy: Pick<AgentPolicy, "defaults">): number {
+  const max = durationMs(GONE_AFTER_MAX);
+  const set = policy.defaults.gone_after;
+  return Math.min(max, set ? durationMs(set) : max);
 }
 
 /** ISO 8601 duration (days, hours, minutes, seconds: what offers use) to milliseconds. */

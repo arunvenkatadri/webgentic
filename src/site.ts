@@ -192,6 +192,8 @@ function trustedIssuer(issuer: string, post: ClientPost, feed: { isLive: (issuer
     revoke: async (token) => {
       await fetch(`${issuer}/oauth/revoke`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token }) });
     },
+    // SPEC §5.5 (v11): the AS can push a card if it lists `agent-policy-confirmation`.
+    canPush: async () => ((await meta()).authorization_details_types_supported as string[] | undefined)?.includes("agent-policy-confirmation") ?? false,
     startConfirmation: async (r) => {
       const { auth_req_id, expires_in } = await post(issuer, "/bc-authorize", r as unknown as Record<string, unknown>);
       return { authReqId: auth_req_id, expiresIn: expires_in };
@@ -313,8 +315,11 @@ export async function createSite(opts: SiteOptions) {
           continue;
         }
         // SPEC §7: grant status says what the grant allows now; the copy from the last token may be old.
+        // v11 (§11.1): a type the grant no longer lists has its subscription ended, not just skipped (the
+        // person turned it off, or the grant lapsed for events after its agent went quiet).
         if (!check.events?.[type]) {
-          skipped.push({ grant_id: g.grantId, why: `the grant no longer asks for ${type}` });
+          await events.endTypes(g.grantId, (t) => !!check.events?.[t], `the grant no longer asks for ${type}`);
+          skipped.push({ grant_id: g.grantId, why: `the grant no longer asks for ${type}; its subscription was ended` });
           continue;
         }
       }
@@ -444,7 +449,7 @@ export async function createSite(opts: SiteOptions) {
       headers.set("authorization", `Bearer ${access_token}`);
       return fetch(input, { ...init, headers });
     };
-    const mcp = new Client({ name: `${policy.site.name} grant feed`, version: "0.11.0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
+    const mcp = new Client({ name: `${policy.site.name} grant feed`, version: "0.12.0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
     await mcp.connect(new StreamableHTTPClientTransport(new URL(endpoint), { fetch: authed }));
     const before = known?.id ? (challenges.get(known.id) ?? 0) : 0;
     pendingSecrets.add(secret);
@@ -483,6 +488,14 @@ export async function createSite(opts: SiteOptions) {
       gateway.grantChanged(e.grant_id, Date.parse(e.changed_at));
       // SPEC §11.1: a revoked grant's event subscriptions end now, not at the next delivery.
       if (e.change === "revoked") await events.terminate(e.grant_id, "the grant was revoked at the authorization server");
+      // v11 (§11.1): a permissions change may have removed event types (the person turned one off, or the
+      // grant lapsed for events after 30 days without its agent): ask grant status, and end those now.
+      const g = grants.get(e.grant_id);
+      if (e.change === "permissions" && g && events.ofGrant(g.grantId).length) {
+        const check = await gateway.grantActive(g).catch(() => undefined);
+        if (check?.active) await events.endTypes(g.grantId, (t) => !!check.events?.[t], "the grant no longer asks for this event type");
+        else if (check) await events.terminate(g.grantId, `grant ${check.why}`);
+      }
       opts.onGrantChanged?.(e, feedIssuer.get(v.subscriptionId) ?? "?");
     } else if (v.kind === "gap" || v.kind === "terminated") {
       // A gap or an end: changes may have been missed, so nothing kept is fresh any more.

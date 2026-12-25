@@ -14,12 +14,15 @@
 // site grants the longest lifetime it can (the SDK can't grant SEP-3415's "no expiry", so a year), and an
 // agent need not wake up to refresh it. A 410 from a closed receiver now drops that one delivery, as
 // SEP-3415 says (v9 ended the subscription); the agent ends its subscriptions with `events/unsubscribe`.
+// v11: a subscription whose receiver has answered only 410 for `defaults.gone_after` (default and most
+// PT24H) is ended by the site, so one an agent left behind does not take deliveries for ever.
 //
 // Agent side: `verifyWebhookRequest` from the SDK client (in agent.ts).
 import { randomUUID } from "node:crypto";
 import * as z from "zod/v4";
 import { EventsError, EventsExtension, InMemoryWebhookSubscriptionStore, type EmitOnlyEventHandle, type WebhookSender } from "@modelcontextprotocol/server/ext/events";
-import type { AgentPolicy, OfferFacts } from "./policy.ts";
+import { goneAfterMs, type AgentPolicy, type OfferFacts } from "./policy.ts";
+import { tokenClock } from "./clock.ts";
 
 /** SPEC §11.2 offer. `price` is binding; `hold_until` is how long the site keeps the terms. */
 export interface EventOffer {
@@ -51,6 +54,8 @@ export interface DeliveryResult {
   delivered: boolean;
   /** The receiver answered 410 Gone: that delivery is dropped (SEP-3415), the subscription stays (SPEC §11.1, v10). */
   gone?: boolean;
+  /** SPEC §11.1 (v11): its receiver had answered only 410 for `gone_after`, so the site ended the subscription. */
+  ended?: boolean;
   attempts: { at: number; status: number | string }[];
 }
 
@@ -95,6 +100,8 @@ export function createSiteEvents(opts: SiteEventsOptions) {
   /** subscription id -> grant and type, while it lives. */
   const subscriptions = new Map<string, { grantId: string; type: string }>();
   const attempts = new Map<string, number>(); // webhook-id -> attempts so far
+  /** SPEC §11.1 (v11): subscription id -> when (token clock) its receiver first answered 410 with no 2xx since. */
+  const goneSince = new Map<string, number>();
   const log: Attempt[] = [];
 
   const sender: WebhookSender = async (r) => {
@@ -117,6 +124,10 @@ export function createSiteEvents(opts: SiteEventsOptions) {
     }
     log.push(a);
     const ok = typeof a.status === "number" && a.status >= 200 && a.status < 300;
+    if (subscriptionId && kind === "event") {
+      if (ok) goneSince.delete(subscriptionId);
+      else if (a.status === 410 && !goneSince.has(subscriptionId)) goneSince.set(subscriptionId, tokenClock.now());
+    }
     const next = ok || a.status === 410 || a.status === 413 ? undefined : opts.retryDelaysMs[n - 1];
     opts.onAttempt?.(a, next);
     return out;
@@ -144,13 +155,27 @@ export function createSiteEvents(opts: SiteEventsOptions) {
         payloadSchema: EventPayload,
         match: (ctx, ev) => ctx.principal === ev.data.grant_id,
         onSubscribe: (ctx) => void subscriptions.set(ctx.subscriptionId, { grantId: ctx.principal!, type }),
-        onUnsubscribe: (ctx) => void subscriptions.delete(ctx.subscriptionId),
+        onUnsubscribe: (ctx) => {
+          subscriptions.delete(ctx.subscriptionId);
+          goneSince.delete(ctx.subscriptionId);
+        },
       }) as EmitOnlyEventHandle<Record<string, unknown>>,
     );
   }
 
   /** The live subscriptions of a grant, by event type. */
   const ofGrant = (grantId: string) => [...subscriptions].filter(([, s]) => s.grantId === grantId).map(([id, s]) => ({ id, ...s }));
+
+  /** End these subscriptions with a signed `terminated` (Forbidden), and forget them. */
+  async function end(ended: { id: string; type: string }[], why: string) {
+    for (const s of ended) await handles.get(s.type)!.terminate(new EventsError("forbidden", why), { subscriptionId: s.id }).catch(() => {});
+    await extension.settled();
+    for (const s of ended) {
+      subscriptions.delete(s.id);
+      goneSince.delete(s.id);
+    }
+    return ended;
+  }
 
   return {
     extension,
@@ -167,15 +192,19 @@ export function createSiteEvents(opts: SiteEventsOptions) {
       await extension.settled();
       const mine = log.slice(from).filter((a) => a.kind === "event" && a.event?.event_id === event.event_id);
       const delivered = mine.some((a) => typeof a.status === "number" && a.status >= 200 && a.status < 300);
-      return { event_id: event.event_id, delivered, gone: mine.some((a) => a.status === 410), attempts: mine.map((a) => ({ at: a.at, status: a.status })) };
+      // SPEC §11.1 (v11): a receiver that has answered only 410 for `gone_after` loses its subscription.
+      const limit = goneAfterMs(opts.policy);
+      const stale = ofGrant(event.grant_id).filter((s) => s.type === event.type && tokenClock.now() - (goneSince.get(s.id) ?? Infinity) >= limit);
+      if (stale.length) await end(stale, `the receiver has answered 410 Gone for ${opts.policy.defaults.gone_after ?? "PT24H"}`);
+      return { event_id: event.event_id, delivered, gone: mine.some((a) => a.status === 410), ...(stale.length ? { ended: true } : {}), attempts: mine.map((a) => ({ at: a.at, status: a.status })) };
     },
     /** SPEC §11.1: the grant was revoked: end each of its subscriptions with a signed `terminated` (Forbidden). */
     async terminate(grantId: string, why: string) {
-      const ended = ofGrant(grantId);
-      for (const s of ended) await handles.get(s.type)!.terminate(new EventsError("forbidden", why), { subscriptionId: s.id }).catch(() => {});
-      await extension.settled();
-      for (const s of ended) subscriptions.delete(s.id);
-      return ended;
+      return end(ofGrant(grantId), why);
+    },
+    /** SPEC §11.1 (v11): end the grant's subscriptions for event types it no longer lists (`terminated`). */
+    async endTypes(grantId: string, keep: (type: string) => boolean, why: string) {
+      return end(ofGrant(grantId).filter((s) => !keep(s.type)), why);
     },
   };
 }

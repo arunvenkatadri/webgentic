@@ -41,11 +41,17 @@
 //                            request stays `cancelled`.
 // - GET  /oauth/authorize, POST /oauth/token grant_type=authorization_code : SPEC §5.1 (v10), OpenID Connect
 //                            for the site's approval page. The site, as the client it already is, asks for an
-//                            ID token whose `sub` is the grant's (the `claims` parameter, OIDC Core §5.5.1);
-//                            the AS answers only if that person is the one signed in here (the demo's stand-in
-//                            for the AS's own session: an `x-demo-person` header), and otherwise sends the
-//                            browser back with `login_required`. The ID token's `sub` is the same identifier
-//                            as in the grant's tokens and grant status.
+//                            ID token whose `sub` is the one grant status gave it (the `claims` parameter,
+//                            OIDC Core §5.5.1); the AS answers only if that person is the one signed in here
+//                            (the demo's stand-in for the AS's own session: an `x-demo-person` header), and
+//                            otherwise sends the browser back with `login_required`. v11: with
+//                            `pairwiseSubjects` the agent's tokens name the person differently; grant status
+//                            and ID tokens for the site's client agree, and that is the bridge.
+// - SPEC §11.1 (v11): a grant with events whose agent has not refreshed, and none of whose tokens a site has
+//                            introspected, for `agent_policy_events_idle_lapse` (30 days) loses its events;
+//                            the AS says so on its grant-change feed. `controls.lapseIdleGrants` is its sweep.
+// - SPEC §5.5 (v11): `controls.setConfirmChannel` stands in for the person choosing, at this AS, that approvals
+//                            come to their phone (`confirm_channel: "ciba"` in the grant's authorization_details).
 // - GET  /jwks.json        : the AS signing key.
 import express from "express";
 import { randomUUID, createHash } from "node:crypto";
@@ -78,6 +84,11 @@ export interface AgentPolicyDetails {
   limits?: Record<string, { amount: number; currency: string; per: "transaction" | "day" }>;
   /** SPEC §11.1: which event types the person wants, and which offers the agent may accept alone. */
   events?: Record<string, EventSubscription>;
+  /**
+   * SPEC §5.5 (v11): the person set at their AS that approvals come to their phone. The site then pushes
+   * the card (CIBA) even when the agent's client could open the approval page. Absent: the default.
+   */
+  confirm_channel?: "ciba";
 }
 
 /** SPEC §5.1 one offer on a card with choices (SPEC §11.4: the person picks on the card). */
@@ -105,7 +116,7 @@ export interface DisplayCard {
 /** SPEC §5.5: `binding_message` is `display.summary` only; the full card goes in `authorization_details`. */
 export interface ConfirmRequest {
   client_id: string; // the site, as a CIBA client
-  login_hint: string; // the person (`sub`)
+  login_hint: string; // the person: the `sub` grant status gave the site's own client (SPEC §5.5, v11)
   binding_message: string;
   authorization_details: [{ type: "agent-policy-confirmation"; agent: string; display: DisplayCard }];
 }
@@ -151,6 +162,18 @@ export interface AuthServerOptions {
    * (local development, SPEC §9). `fetch`: how webhooks are sent. `onDelivery`: told of each POST (demo).
    */
   grantEvents?: { trustedOrigins?: string[]; fetch?: typeof fetch; onDelivery?: (body: unknown, status: number | string) => void };
+  /**
+   * SPEC §5.1 (v11): pairwise subject identifiers (OIDC Core §8.1), one sector per client: the agent's
+   * tokens carry one `sub`, and grant status, ID tokens and CIBA use another, the one for the site's client.
+   * Off by default (public identifiers).
+   */
+  pairwiseSubjects?: boolean;
+  /**
+   * SPEC §11.1 (v11): a grant with events and no refresh, and no introspection of its tokens (a call at a
+   * site), for this long lapses for events. Default and most: 30 days. Stated as
+   * `agent_policy_events_idle_lapse` (seconds) in the metadata.
+   */
+  eventsIdleLapseS?: number;
 }
 
 /** Test and demo hooks: what the person can change at their AS without a new consent (SPEC §7, §11.1). */
@@ -159,6 +182,13 @@ export interface AuthServerControls {
   setEvents(grantId: string, events: Record<string, EventSubscription>): void;
   /** SPEC §7 (v8): the person changes what the agent may do, or their limits, at their AS. */
   setPermissions(grantId: string, change: { actions?: string[]; limits?: AgentPolicyDetails["limits"] }): void;
+  /** SPEC §5.5 (v11): the person sets whether approvals come to their phone (`ciba`) or as the default. */
+  setConfirmChannel(grantId: string, channel: "ciba" | undefined): void;
+  /**
+   * SPEC §11.1 (v11): the AS's periodic sweep: every grant with events whose agent has not refreshed, or
+   * been introspected at a site, for `agent_policy_events_idle_lapse` loses its events. Returns those grants.
+   */
+  lapseIdleGrants(): string[];
   /** Test hook: grant status answers 503 (the AS is down). */
   setGrantStatusDown(down: boolean): void;
   /** Test hook: behave like a stock CIBA AS with no cancel endpoint (SPEC §5.5). */
@@ -174,6 +204,7 @@ type ConfirmStatus = "pending" | "approved" | "denied" | "cancelled";
 
 interface Grant {
   id: string;
+  /** The person, as this AS knows them. What a client sees is `subFor(sub, client)` (pairwise or public). */
   sub: string;
   agent: string;
   jkt: string;
@@ -187,7 +218,12 @@ interface Grant {
    * agent whose refresh response was lost can retry with the old one.
    */
   previousRefreshToken?: string;
+  /** SPEC §11.1 (v11): the last time (token clock) the agent refreshed, or one of its tokens was introspected. */
+  lastSeen: number;
 }
+
+/** SPEC §11.1 (v11): the default, and the most, an AS waits before a grant with events and no activity lapses for events. */
+export const EVENTS_IDLE_LAPSE_S = 30 * 86_400;
 
 const DPOP_MAX_AGE_S = 60;
 const CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
@@ -203,6 +239,27 @@ export async function createAuthServer(opts: AuthServerOptions) {
   const grantMaxAgeS = Math.min(60, Math.max(0, opts.grantMaxAgeS ?? 60));
   let grantStatusDown = false;
   let cancelSupported = true;
+  const idleLapseS = Math.min(EVENTS_IDLE_LAPSE_S, Math.max(0, opts.eventsIdleLapseS ?? EVENTS_IDLE_LAPSE_S));
+  /**
+   * SPEC §5.1 (v11): the `sub` a client sees. With pairwise identifiers the sector is the client (for the
+   * agent's tokens, the agent operator; for grant status, ID tokens and CIBA, the site's client_id), so
+   * the agent's token and the site's ID token name the person differently, and grant status is the bridge.
+   */
+  const pairwiseSalt = randomUUID();
+  const subFor = (person: string, sector: string) =>
+    opts.pairwiseSubjects ? `ps_${createHash("sha256").update(`${pairwiseSalt}|${new URL(sector).origin}|${person}`).digest("base64url").slice(0, 22)}` : person;
+  /**
+   * SPEC §11.1 (v11): a grant with events whose agent has neither refreshed nor been introspected at a
+   * site for the idle period lapses for events: the AS removes them (other permissions stay) and says so on
+   * its grant-change feed. Checked before the AS answers anything about the grant, and by the sweep.
+   */
+  function lapseIfIdle(g: Grant): boolean {
+    if (g.revoked || tokenClock.now() - g.lastSeen <= idleLapseS * 1000) return false;
+    if (!g.details.some((d) => Object.keys(d.events ?? {}).length > 0)) return false;
+    g.details = g.details.map((d) => (d.type === "agent-policy" ? { ...d, events: {} } : d));
+    void grantChanged(g, "permissions");
+    return true;
+  }
 
   const once = (jti: string | undefined, ttlS: number) => {
     const now = Date.now();
@@ -273,11 +330,12 @@ export async function createAuthServer(opts: AuthServerOptions) {
       authorization_endpoint: `${opts.issuer}/oauth/authorize`,
       response_types_supported: ["code"],
       scopes_supported: ["openid"],
-      subject_types_supported: ["public"],
+      subject_types_supported: [opts.pairwiseSubjects ? "pairwise" : "public"],
       id_token_signing_alg_values_supported: ["EdDSA"],
       claims_parameter_supported: true,
       agent_policy_grant_status_endpoint: `${opts.issuer}/oauth/grant-status`, // SPEC §7
       agent_policy_grant_max_age: grantMaxAgeS, // SPEC §7 (v8)
+      agent_policy_events_idle_lapse: idleLapseS, // SPEC §11.1 (v11)
       // SPEC §7.3 (v9): the grant-change feed, an MCP server with the Events extension.
       ...(opts.grantEvents ? { agent_policy_grant_events_endpoint: `${opts.issuer}/agent-policy/mcp`, agent_policy_grant_events_max_age: GRANT_EVENTS_MAX_AGE_S } : {}),
       backchannel_authentication_endpoint: `${opts.issuer}/bc-authorize`,
@@ -300,7 +358,7 @@ export async function createAuthServer(opts: AuthServerOptions) {
     const tier = opts.members?.[g.sub];
     const membership: Membership | undefined = tier
       ? // SPEC §10: base64url SHA-256 of issuer + "|" + sub
-        { program: opts.program ?? opts.name, id_hash: createHash("sha256").update(`${opts.issuer}|${g.sub}`).digest("base64url"), tier }
+        { program: opts.program ?? opts.name, id_hash: createHash("sha256").update(`${opts.issuer}|${subFor(g.sub, g.agent)}`).digest("base64url"), tier }
       : undefined;
     return new SignJWT({
       act: { sub: g.agent }, // the agent acting for the person (SPEC §3.1: the operator)
@@ -311,7 +369,7 @@ export async function createAuthServer(opts: AuthServerOptions) {
     })
       .setProtectedHeader({ alg: "EdDSA", kid: publicJwk.kid, typ: "at+jwt" })
       .setIssuer(opts.issuer)
-      .setSubject(g.sub)
+      .setSubject(subFor(g.sub, g.agent)) // SPEC §5.1 (v11): pairwise or public; the sector is the agent's client
       .setAudience(g.resource)
       .setIssuedAt(tokenClock.nowS())
       .setExpirationTime(tokenClock.nowS() + 900) // 15 minutes
@@ -351,7 +409,7 @@ export async function createAuthServer(opts: AuthServerOptions) {
       const id_token = await new SignJWT({ ...(c.nonce ? { nonce: c.nonce } : {}), auth_time: Math.floor(c.authTime / 1000) })
         .setProtectedHeader({ alg: "EdDSA", kid: publicJwk.kid, typ: "JWT" })
         .setIssuer(opts.issuer)
-        .setSubject(c.sub) // the same identifier as in the grant's tokens and grant status
+        .setSubject(subFor(c.sub, client)) // SPEC §5.1 (v11): the identifier grant status gives this same client
         .setAudience(client)
         .setIssuedAt()
         .setExpirationTime("5m")
@@ -371,6 +429,8 @@ export async function createAuthServer(opts: AuthServerOptions) {
         res.status(400).json({ error: "invalid_dpop_proof", error_description: why });
         return;
       }
+      lapseIfIdle(g); // SPEC §11.1 (v11): a refresh after the idle period does not bring the events back
+      g.lastSeen = tokenClock.now();
       // SPEC §3.4 rotation (optional): the new one replaces the presented one; the previous one keeps working
       // until the new one is first used, so a lost response can be retried. Using the new one retires the old.
       if (opts.rotateRefreshTokens) {
@@ -396,7 +456,7 @@ export async function createAuthServer(opts: AuthServerOptions) {
       return;
     }
     // A new consent is a new grant: that is how a person "rebinds" after a revocation (SPEC §7).
-    const g: Grant = { id: `g_${randomUUID().slice(0, 8)}`, sub: user, agent: agent.id, jkt: agent.jkt, resource, details, revoked: false };
+    const g: Grant = { id: `g_${randomUUID().slice(0, 8)}`, sub: user, agent: agent.id, jkt: agent.jkt, resource, details, revoked: false, lastSeen: tokenClock.now() };
     if (offline_access === true) g.refreshToken = `rt_${randomUUID()}`;
     grants.set(g.id, g);
     res.json({ access_token: await mint(g), token_type: "Bearer", expires_in: 900, grant_id: g.id, authorization_details: details, ...(g.refreshToken ? { refresh_token: g.refreshToken } : {}) });
@@ -435,7 +495,8 @@ export async function createAuthServer(opts: AuthServerOptions) {
       return void back({ error: "invalid_request" });
     }
     // OIDC Core §5.5.1: a requested sub value gets a positive answer only for that person.
-    if (wanted !== undefined && wanted !== person) return void back({ error: "login_required", error_description: "the person signed in here is not the one asked for" });
+    // SPEC §5.1 (v11): the value is the `sub` grant status gave this client, so compare in this client's sector.
+    if (wanted !== undefined && wanted !== subFor(person, clientId)) return void back({ error: "login_required", error_description: "the person signed in here is not the one asked for" });
     const code = randomUUID();
     codes.set(code, { clientId, redirectUri, sub: person, nonce: q.nonce, exp: Date.now() + 60_000, authTime: Date.now() });
     back({ code });
@@ -479,6 +540,11 @@ export async function createAuthServer(opts: AuthServerOptions) {
     }
     const expired = (claims.exp ?? 0) * 1000 < tokenClock.now();
     const g = grants.get(String(claims.grant_id));
+    // SPEC §11.1 (v11): an introspection is a call at a site, so it counts as the agent being alive.
+    if (g && claims.iss === opts.issuer && !expired && sameOrigin(String(claims.aud), client)) {
+      lapseIfIdle(g);
+      g.lastSeen = tokenClock.now();
+    }
     const active = claims.iss === opts.issuer && !expired && !revokedTokens.has(String(claims.jti)) && !!g && !g.revoked && sameOrigin(String(claims.aud), client);
     res.json(active ? { active, sub: claims.sub, cnf: claims.cnf, exp: claims.exp, grant_id: claims.grant_id } : { active: false });
   });
@@ -499,8 +565,11 @@ export async function createAuthServer(opts: AuthServerOptions) {
       res.json({ active: false });
       return;
     }
+    lapseIfIdle(g); // SPEC §11.1 (v11)
     // v10: no per-answer max_age (v9 had one); `agent_policy_grant_max_age` in the metadata is the one place.
-    res.json({ active: true, grant_id: g.id, sub: g.sub, act: { sub: g.agent }, cnf: { jkt: g.jkt }, resource: g.resource, authorization_details: g.details });
+    // SPEC §5.1 (v11): `sub` is the person as this client sees them (pairwise: the site's sector), the value
+    // the site asks for on its approval page and sends as CIBA's login_hint.
+    res.json({ active: true, grant_id: g.id, sub: subFor(g.sub, client), act: { sub: g.agent }, cnf: { jkt: g.jkt }, resource: g.resource, authorization_details: g.details });
   });
 
   // CIBA-shaped back channel (OpenID CIBA §7.1, heavily simplified: no client registration or
@@ -605,7 +674,7 @@ export async function createAuthServer(opts: AuthServerOptions) {
     return p;
   }
   if (grantEvents) {
-    const mcp = toNodeHandler(createMcpHandler(() => new McpServer({ name: `${opts.name} grant events`, version: "0.11.0" }, { extensions: [grantEvents] }), { legacy: "reject" }));
+    const mcp = toNodeHandler(createMcpHandler(() => new McpServer({ name: `${opts.name} grant events`, version: "0.12.0" }, { extensions: [grantEvents] }), { legacy: "reject" }));
     app.all("/agent-policy/mcp", async (req, res) => {
       try {
         const token = (req.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
@@ -628,6 +697,18 @@ export async function createAuthServer(opts: AuthServerOptions) {
       const g = grants.get(grantId)!;
       g.details = g.details.map((d) => (d.type === "agent-policy" ? { ...d, ...(change.actions ? { actions: change.actions } : {}), ...(change.limits ? { limits: change.limits } : {}) } : d));
       void grantChanged(g, "permissions");
+    },
+    setConfirmChannel(grantId, channel) {
+      const g = grants.get(grantId)!;
+      g.details = g.details.map((d) => {
+        if (d.type !== "agent-policy") return d;
+        const { confirm_channel: _, ...rest } = d;
+        return channel ? { ...rest, confirm_channel: channel } : rest;
+      });
+      void grantChanged(g, "permissions");
+    },
+    lapseIdleGrants() {
+      return [...grants.values()].filter((g) => lapseIfIdle(g)).map((g) => g.id);
     },
     setGrantStatusDown(down) {
       grantStatusDown = down;

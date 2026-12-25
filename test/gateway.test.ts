@@ -1,8 +1,8 @@
-// Gateway checks against SPEC.md (agent-policy/0.11): signature profile, token, binding, permit, limits,
+// Gateway checks against SPEC.md (agent-policy/0.12): signature profile, token, binding, permit, limits,
 // confirmation, revocation, refusal delivery, the well-known files, members (§10), events (§11), agents.txt
-// (§12), one test per earlier fix (the "v6/v7/v8 fixes" suites), and one per path v9 moved onto MCP's own
-// mechanisms (the "v9" suites: the extension, URL-mode elicitation and MRTR, the Events extension), and one
-// per v10 fix (the "v10 fixes" suite, and the v10 tests beside the ones they replace).
+// (§12), one test per earlier fix (the "v6/v7/v8 fixes" suites), one per path v9 moved onto MCP's own
+// mechanisms (the "v9" suites: the extension, URL-mode elicitation and MRTR, the Events extension), one
+// per v10 fix (the "v10 fixes" suite), and one per v11 decision (the "v11 decisions" suite).
 import { test, before, after, beforeEach, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -25,7 +25,7 @@ import type { SiteEvent } from "../src/events.ts";
 import { CLIENT_CAPABILITIES_META, PROTOCOL_VERSION_META, REFUSAL_RPC_CODE } from "../src/gateway.ts";
 import { EXTENSION_ID, EXTENSION_REVISION, SPEC_VERSION } from "../src/policy.ts";
 import type { ConfirmRequest } from "../src/auth-server.ts";
-import { autoAcceptFailures, buildPolicy, durationMs, isoDuration, localDateIn, minDecisionMs } from "../src/policy.ts";
+import { autoAcceptFailures, buildPolicy, durationMs, goneAfterMs, isoDuration, localDateIn, minDecisionMs } from "../src/policy.ts";
 import { tokenClock } from "../src/clock.ts";
 
 type Stack = Awaited<ReturnType<typeof startStack>>;
@@ -98,7 +98,7 @@ async function refusal(fn: () => Promise<unknown>): Promise<PolicyRefused> {
 }
 
 /** A 2026-07-28 request: every request carries the protocol version and the client's capabilities in `_meta`. */
-const ENVELOPE = { [PROTOCOL_VERSION_META]: "2026-07-28", [CLIENT_CAPABILITIES_META]: { elicitation: { url: {} }, extensions: { [EXTENSION_ID]: { revision: "0.11" } } }, "io.modelcontextprotocol/clientInfo": { name: "raw", version: "1" } };
+const ENVELOPE = { [PROTOCOL_VERSION_META]: "2026-07-28", [CLIENT_CAPABILITIES_META]: { elicitation: { url: {} }, extensions: { [EXTENSION_ID]: { revision: "0.12" } } }, "io.modelcontextprotocol/clientInfo": { name: "raw", version: "1" } };
 const rpc = (method: string, params: any = {}, id = 1) => ({ jsonrpc: "2.0", id, method, params: { ...params, _meta: { ...ENVELOPE, ...(params?._meta ?? {}) } } });
 const MCP_HEADERS = { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28" };
 /** 2026-07-28 (SEP-2243): the Mcp-Method and Mcp-Name headers mirror the body. */
@@ -224,14 +224,20 @@ describe("well-known files (SPEC §0, §1, §2, §8, §11.1)", () => {
     ]);
   });
 
-  test("SPEC.md is agent-policy/0.11 and its cross-references resolve (sections, and the §4.2 steps §10 points at)", () => {
+  test("SPEC.md is agent-policy/0.12 and its cross-references resolve (sections, and the §4.2 steps §10 points at)", () => {
     const spec = readFileSync(new URL("../SPEC.md", import.meta.url), "utf8");
-    assert.match(spec, /"spec": "agent-policy\/0\.11"/);
-    assert.doesNotMatch(spec.split("## 0.")[1], /agent-policy\/0\.10"|revision": "0\.10"/);
-    // v10: the spec keeps only its own change table; the older ones are in CHANGELOG.md
-    assert.deepEqual([...spec.matchAll(/^## What changed from (v\d+)/gm)].map((m) => m[1]), ["v9"]);
+    assert.match(spec, /"spec": "agent-policy\/0\.12"/);
+    assert.doesNotMatch(spec.split("## 0.")[1], /agent-policy\/0\.1[01]"|revision": "0\.1[01]"/);
+    // the spec keeps only its own change table; the older ones are in CHANGELOG.md
+    assert.deepEqual([...spec.matchAll(/^## What changed from (v\d+)/gm)].map((m) => m[1]), ["v10"]);
     const changelog = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
-    assert.deepEqual([...changelog.matchAll(/^## v(\d+) /gm)].map((m) => Number(m[1])), [9, 8, 7, 6, 5, 4, 3]);
+    assert.deepEqual([...changelog.matchAll(/^## v(\d+) /gm)].map((m) => Number(m[1])), [10, 9, 8, 7, 6, 5, 4, 3]);
+    // v11: the open questions live in OPEN-QUESTIONS.md; every one the spec names exists there
+    const open = readFileSync(new URL("../OPEN-QUESTIONS.md", import.meta.url), "utf8");
+    const ids = new Set([...open.matchAll(/^#{2,3} (Q\d+)\./gm)].map((m) => m[1]));
+    assert.ok(ids.size >= 10);
+    assert.match(/## Still open[\s\S]*/.exec(spec)![0], /OPEN-QUESTIONS\.md/);
+    for (const [, id] of spec.matchAll(/\b(Q\d+)\b/g)) assert.ok(ids.has(id), `SPEC names ${id}`);
     const sections = new Set([...spec.matchAll(/^#{2,3} (\d+(?:\.\d+)?)[. ]/gm)].map((m) => m[1]));
     const missing = [...spec.matchAll(/§(\d+(?:\.\d+)?)/g)].map((m) => m[1]).filter((r) => !sections.has(r));
     assert.deepEqual([...new Set(missing)], []);
@@ -426,7 +432,7 @@ describe("permit (SPEC §4.2, §4.4) and refusal delivery (§6)", () => {
   test("lifecycle messages are always allowed: server/discover (2026-07-28), ping and notifications (2025-11-25) pass with no rule", async () => {
     const agent = await newAgent({ connect: false });
     const discovered = (await rawPost(agent, rpc("server/discover", {}))).result;
-    assert.deepEqual(discovered.capabilities.extensions[EXTENSION_ID], { revision: "0.11", policy: `${stack.siteUrl}/.well-known/agent-policy.json` });
+    assert.deepEqual(discovered.capabilities.extensions[EXTENSION_ID], { revision: "0.12", policy: `${stack.siteUrl}/.well-known/agent-policy.json` });
     const legacy = { ...MCP_HEADERS, "mcp-protocol-version": "2025-11-25" };
     const ping = await agent.signedFetch(agent.policy!.connect.mcp, { method: "POST", headers: legacy, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) });
     const text = await ping.text(); // 2025-11-25 Streamable HTTP may answer as an SSE stream
@@ -1518,7 +1524,9 @@ describe("events and offers (SPEC §11)", () => {
     stack.authControls.member.setEvents(agent.grantId!, { "flight.disruption": { auto_accept: { rebook: RULE } } });
     const r = await stack.site.publish(user, "flight.gate_change", { summary: "gate B14" });
     assert.deepEqual(r.sent, []);
-    assert.equal(r.skipped[0].why, "the grant no longer asks for flight.gate_change"); // the token's copy still lists it
+    assert.equal(r.skipped[0].why, "the grant no longer asks for flight.gate_change; its subscription was ended"); // the token's copy still lists it
+    // v11 (§11.1): the subscription for the type she turned off is ended, not kept for ever
+    assert.deepEqual(stack.site.events.ofGrant(agent.grantId!).map((s) => s.type), ["flight.disruption"]);
     await agent.idle();
   });
 
@@ -1898,7 +1906,7 @@ describe("agents.txt (SPEC §12)", () => {
     const agent = new Agent(stack.operatorUrl, key);
     const { pointer, policy } = await agent.discoverFromAgentsTxt(stack.siteUrl);
     assert.equal(pointer, `${stack.siteUrl}/.well-known/agent-policy.json`);
-    assert.equal(policy.spec, "agent-policy/0.11");
+    assert.equal(policy.spec, "agent-policy/0.12");
     assert.deepEqual(agent.authServers.map((a) => a.issuer), [stack.memberAuthUrl, stack.authUrl]);
     await agent.connect();
     assert.deepEqual((await agent.reconcileAgentsTxt()).conflicts, []);
@@ -2347,7 +2355,7 @@ describe("v9: MCP's own mechanisms (URL elicitation, MRTR, extensions, Events)",
     for (const era of ["auto", "legacy"] as const) {
       const agent = await newAgent({ options: { era } });
       const ext = (agent.mcp.getServerCapabilities() as any)?.extensions?.[EXTENSION_ID];
-      assert.deepEqual(ext, { revision: "0.11", policy: `${stack.siteUrl}/.well-known/agent-policy.json` }, era);
+      assert.deepEqual(ext, { revision: "0.12", policy: `${stack.siteUrl}/.well-known/agent-policy.json` }, era);
     }
   });
 
@@ -2518,7 +2526,7 @@ describe("v10 fixes", () => {
       agent.fetchImpl = inner;
     }
     const call = calls.find((m) => m.method === "tools/call");
-    assert.deepEqual(call.params._meta[CLIENT_CAPABILITIES_META], { elicitation: { url: {} }, extensions: { [EXTENSION_ID]: { revision: "0.11" } } });
+    assert.deepEqual(call.params._meta[CLIENT_CAPABILITIES_META], { elicitation: { url: {} }, extensions: { [EXTENSION_ID]: { revision: "0.12" } } });
     // a stock client declared elicitation.url in initialize, but a stateless server doesn't keep that (v9 did, per key)
     const stock = await newAgent({ options: { era: "legacy", extension: false } });
     await stock.requestToken(newUser(), BOOK, stack.authUrl);
@@ -2530,5 +2538,150 @@ describe("v10 fixes", () => {
     assert.ok(s2.body.confirmation!.url, "and the page's URL, which its model can show");
     assert.equal(await stack.site.gateway.settled(s2.body.confirmation!.id), "approved");
     assert.equal((await stock.call("book_flight", EA100)).flight_id, "EA100"); // the identical retry, once
+  });
+});
+
+// v11 (agent-policy/0.12): the three pre-freeze decisions, one test (or two) each.
+describe("v11 decisions", () => {
+  const EA100 = { flight_id: "EA100" };
+  const GATE = { actions: ["book_flight"], limits: BOOK.limits, events: { "flight.gate_change": {} } } satisfies GrantRequest;
+  beforeEach(() => {
+    pick = undefined;
+    answer = true;
+  });
+
+  test("§5.1: one sub per person through grant status: with pairwise identifiers the token's sub and the site's differ, and the approval page still signs in the right person", async () => {
+    const pairwiseApprovals: ConfirmRequest[] = [];
+    const s = await startStack({ pairwiseAcme: true, directoryRefetchMs: 0, approve: async (r) => (pairwiseApprovals.push(r), true) });
+    try {
+      const meta = await (await fetch(`${s.authUrl}/.well-known/oauth-authorization-server`)).json();
+      assert.deepEqual(meta.subject_types_supported, ["pairwise"]);
+      const agent = await newAgent({ s });
+      const token = await agent.requestToken("user:pw1", BOOK, s.authUrl);
+      const tokenSub = String(decodeJwt(token).sub);
+      assert.match(tokenSub, /^ps_/);
+      const st = await s.site.clientPost(s.authUrl, "/oauth/grant-status", { grant_id: agent.grantId, resource: agent.policy!.connect.mcp });
+      assert.equal(st.active, true);
+      assert.notEqual(st.sub, tokenSub, "the site's client sees the person under another identifier");
+      // a write passes the grant status check (same agent and key; the subs differ by design)
+      const asked = await refusal(() => agent.call("book_flight", EA100));
+      assert.equal(asked.via, "input-required");
+      const url = asked.body.confirmation!.url;
+      // someone else signed in at Acme ID can't open it: the site asked for the sub grant status gave it
+      const other = await s.openApproval(url, "user:pw2");
+      assert.equal(other.status, 403);
+      // the person can: the ID token's sub is grant status's sub, not the token's
+      await agent.waitForPerson(asked.body.confirmation!);
+      assert.equal(await s.site.gateway.settled(asked.body.confirmation!.id), "approved");
+      agent.confirmation = asked.body.confirmation!.proof;
+      assert.equal((await agent.call("book_flight", EA100)).flight_id, "EA100");
+      // CIBA names the person the same way: login_hint is grant status's sub
+      const voice = await newAgent({ s, options: { urlElicitation: false } });
+      await voice.requestToken("user:pw3", BOOK, s.authUrl);
+      const vst = await s.site.clientPost(s.authUrl, "/oauth/grant-status", { grant_id: voice.grantId, resource: voice.policy!.connect.mcp });
+      const pushed = await refusal(() => voice.call("book_flight", EA100));
+      await s.site.gateway.settled(pushed.body.confirmation!.id);
+      assert.equal(pairwiseApprovals.at(-1)!.login_hint, vst.sub);
+      assert.notEqual(vst.sub, String(decodeJwt(voice.token!).sub));
+      await agent.close();
+      await voice.close();
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("§11.1: a grant with events and no refresh or call for 30 days lapses for events; the AS says so on its feed and the site ends the subscriptions; other permissions stay", async () => {
+    const meta = await (await fetch(`${stack.authUrl}/.well-known/oauth-authorization-server`)).json();
+    assert.equal(meta.agent_policy_events_idle_lapse, 30 * 86_400);
+    const quiet = await newAgent();
+    await quiet.requestToken(newUser(), GATE, stack.authUrl);
+    const alive = await newAgent();
+    await alive.requestToken(newUser(), GATE, stack.authUrl);
+    assert.equal(stack.site.events.ofGrant(quiet.grantId!).length, 1);
+    try {
+      tokenClock.advance(20 * 86_400_000);
+      await alive.refreshToken(); // a live agent refreshes now and then, which keeps its events
+      tokenClock.advance(11 * 86_400_000);
+      assert.deepEqual(stack.authControls.acme.lapseIdleGrants(), [quiet.grantId]);
+      await stack.acmeAuth.settled();
+      await quiet.idle();
+      // the site heard it on the grant-change feed and ended the subscription with a signed `terminated`
+      assert.deepEqual(stack.site.events.ofGrant(quiet.grantId!), []);
+      assert.ok(quiet.events.some((e) => e.outcome === "terminated"));
+      assert.equal(quiet.subscriptions.size, 0);
+      assert.equal(stack.site.events.ofGrant(alive.grantId!).length, 1, "the agent that refreshed keeps its events");
+      // the events are gone from the grant; its actions and limits are not
+      const st = await stack.site.clientPost(stack.authUrl, "/oauth/grant-status", { grant_id: quiet.grantId, resource: quiet.policy!.connect.mcp });
+      const d = st.authorization_details[0];
+      assert.deepEqual(d.events, {});
+      assert.deepEqual(d.actions, ["book_flight"]);
+      assert.deepEqual(d.limits, BOOK.limits);
+      // a late refresh does not bring them back; the agent asks the person again for that (a new consent)
+      await quiet.refreshToken();
+      assert.deepEqual((decodeJwt(quiet.token!).authorization_details as any[])[0].events, {});
+    } finally {
+      tokenClock.reset();
+      await quiet.close();
+      await alive.close();
+    }
+  });
+
+  test("§11.1: a site ends a subscription whose receiver has answered 410 for 24 hours (defaults.gone_after may shorten it, never lengthen it)", async () => {
+    const user = newMember("gold");
+    const agent = await newAgent();
+    await agent.requestToken(user, { actions: ["book_flight"], events: { "flight.gate_change": {} } }, stack.memberAuthUrl);
+    stack.inboxes.close(agent.inbox!); // the agent vanished without unsubscribing
+    const live = () => stack.site.events.ofGrant(agent.grantId!).length;
+    try {
+      const r1 = await stack.site.publish(user, "flight.gate_change", { summary: "gate B12" });
+      assert.equal(r1.sent[0].gone, true);
+      assert.equal(live(), 1, "one 410 drops that delivery only (SEP-3415)");
+      tokenClock.advance(23 * 3_600_000);
+      assert.equal((await stack.site.publish(user, "flight.gate_change", { summary: "gate B14" })).sent[0].ended, undefined);
+      assert.equal(live(), 1, "23 hours of 410s: still there");
+      tokenClock.advance(3_600_000);
+      const r3 = await stack.site.publish(user, "flight.gate_change", { summary: "gate B16" });
+      assert.equal(r3.sent[0].ended, true);
+      assert.equal(live(), 0, "24 hours of 410s: ended");
+    } finally {
+      tokenClock.reset();
+      await agent.close();
+    }
+    assert.equal(goneAfterMs({ defaults: { ...stack.site.policy.defaults, gone_after: "PT1H" } }), 3_600_000);
+    assert.equal(goneAfterMs({ defaults: { ...stack.site.policy.defaults, gone_after: "PT48H" } }), 86_400_000);
+    assert.equal(goneAfterMs(stack.site.policy), 86_400_000);
+  });
+
+  test("§5.5: one channel per confirmation: URL elicitation by default; once the person sets approvals to their phone, a card is pushed (CIBA) though the client could open the page, and nothing goes out on both", async () => {
+    const user = newMember("blue");
+    const agent = await newAgent(); // declares URL elicitation
+    let pagesShown = 0;
+    const show = agent.onUrl!;
+    agent.onUrl = (url, m, c) => (pagesShown++, show(url, m, c));
+    await agent.requestToken(user, { ...BOOK, actions: [...BOOK.actions, "change_seat"] }, stack.memberAuthUrl);
+    approvals = [];
+    const byPage = await refusal(() => agent.call("book_flight", EA100));
+    assert.equal(byPage.via, "input-required");
+    assert.equal(byPage.body.confirmation!.pushed_to, undefined, "no card pushed beside the page");
+    await agent.waitForPerson(byPage.body.confirmation!);
+    assert.equal(pagesShown, 1);
+    agent.confirmation = byPage.body.confirmation!.proof;
+    const booking = await agent.call("book_flight", EA100);
+    // she sets, at Example Air (her AS), that approvals come to her phone
+    stack.authControls.member.setConfirmChannel(agent.grantId!, "ciba");
+    approvals = [];
+    const seat = { booking_id: booking.id, seat: "3C" }; // blue members confirm seat changes
+    const byPhone = await refusal(() => agent.call("change_seat", seat));
+    assert.equal(byPhone.via, "tool-result", "the in-band refusal, not a URL elicitation");
+    assert.equal(byPhone.body.confirmation!.pushed_to, stack.memberAuthUrl);
+    assert.equal(pagesShown, 1, "the host was not asked to open the page");
+    const moved = await agent.awaitConfirmation("change_seat", seat, byPhone.body.confirmation!);
+    assert.equal(moved.seat, "3C");
+    assert.equal(approvals.length, 1, "one card, on her phone");
+    // turned back: the page again
+    stack.authControls.member.setConfirmChannel(agent.grantId!, undefined);
+    const back = await refusal(() => agent.call("change_seat", { ...seat, seat: "4C" }));
+    assert.equal(back.via, "input-required");
+    await agent.close();
   });
 });

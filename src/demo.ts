@@ -1,9 +1,10 @@
 // npm run demo [-- --confirm=auto|prompt] [-- --consent=yes|no]
 //
-// An airline day with Agent Policy (agent-policy/0.11, an MCP extension) at Example Air, printing each step.
-// v10: the approval page signs the person in with OpenID Connect at the grant's issuer; a pending ask says
-// when to retry; the site refreshes its grant-change subscription every minute; agent subscriptions last as
-// long as the grant; a 2025-11-25 agent repeats its capabilities on every request.
+// An airline day with Agent Policy (agent-policy/0.12, an MCP extension) at Example Air, printing each step.
+// v11: Acme ID uses pairwise subject identifiers, and grant status is the bridge between the agent's token
+// and the approval page's sign-in; a grant whose agent goes quiet for 30 days lapses for events, and a
+// receiver that answers 410 for a day loses its subscription; a person who wants approvals on their phone
+// gets a CIBA card even when the client could open the page (one channel per confirmation).
 //   Alice, a gold Example Air Miles member, has her agent book a flight (Example Air asks her through MCP's
 //   URL-mode elicitation: its own approval page; the proof is the MRTR requestState) and change her seat
 //   with no prompt, then stops letting it book at her AS (the site checks what she allows now).
@@ -103,7 +104,7 @@ async function approve(req: ConfirmRequest, from: string): Promise<boolean | str
   const d = req.authorization_details[0].display;
   const page = / web( \(signed in at (.*)\))?$/.exec(from);
   const signedIn = page?.[2] === acmeUrl ? "Acme ID" : page?.[2] ? "Example Air" : undefined;
-  person(`${page ? `opens ${from.replace(/ web.*$/, "")}'s approval page (the host showed the URL; signed in with OpenID Connect at ${signedIn}, as the grant's sub)` : `push from the ${from} app`}: "${req.binding_message}"${d.amount !== undefined ? `, ${d.amount} ${d.currency}` : ""}`);
+  person(`${page ? `opens ${from.replace(/ web.*$/, "")}'s approval page (the host showed the URL; signed in with OpenID Connect at ${signedIn}, as the sub grant status gave Example Air)` : `push from the ${from} app`}: "${req.binding_message}"${d.amount !== undefined ? `, ${d.amount} ${d.currency}` : ""}`);
   info(`${c.dim}   card: ${d.items.map((i) => `${i.label}: ${i.value}`).join(" · ")} · agent ${req.authorization_details[0].agent}${c.reset}`);
   if (holdCard) return holdCard;
   if (d.choices) {
@@ -158,6 +159,7 @@ async function main() {
   const stack = await startStack({
     consent,
     approve,
+    pairwiseAcme: true, // SPEC §5.1 (v11): Acme ID gives each client its own `sub` for a person
     // SPEC §5.5 (v8): the AS takes a card the agent cancelled off the person's phone.
     withdraw: (req, from) => person(`the card "${req.binding_message}" disappears from the ${from} app: cancelled by the agent, nothing to do`),
     retryBaseMs: 200,
@@ -467,9 +469,12 @@ async function main() {
     await carol.discover(stack.siteUrl);
     await carol.connect();
     await carol.requestToken("user:carol", { actions: ["book_flight", "change_seat", "request_upgrade"], limits: { book_flight: { amount: 500, currency: "USD", per: "day" } } }, stack.authUrl);
-    info(`iss=${decodeJwt(carol.token!).iss} (Acme ID), no membership claim`);
+    const carolSub = String(decodeJwt(carol.token!).sub);
+    info(`iss=${decodeJwt(carol.token!).iss} (Acme ID), no membership claim, sub=${carolSub} (pairwise: Acme ID names her differently to each client)`);
+    const carolStatus = await stack.site.clientPost(stack.authUrl, "/oauth/grant-status", { grant_id: carol.grantId, resource: policy.connect.mcp });
+    info(`grant status, asked by Example Air as its own client, names her sub=${carolStatus.sub}: that is the identifier Example Air uses for her at Acme ID (approval page, CIBA)`);
     const c1 = await expectRefusal(() => carol.call("book_flight", { flight_id: "EA210" }));
-    info(`her agent declared no URL elicitation (no screen), so Example Air pushed a card through Acme ID (CIBA): pushed_to ${c1.body.confirmation!.pushed_to}; the proof came in the refusal`);
+    info(`her agent declared no URL elicitation (no screen), so Example Air pushed a card through Acme ID (CIBA, login_hint = grant status's sub): pushed_to ${c1.body.confirmation!.pushed_to}; the proof came in the refusal`);
     info(`no host can tell her agent she has answered, so it retries with the proof after the ask's retry_after (${c1.body.retry_after} s), and again after each "still waiting"`);
     const cb = await carol.awaitConfirmation("book_flight", { flight_id: "EA210" }, c1.body.confirmation!);
     ok(`booked ${cb.id}: ${cb.flight_id}, perks: ${JSON.stringify(cb.perks)}`);
@@ -545,7 +550,7 @@ async function main() {
     info(`subscribed: ${[...carolEvents.subscriptions.values()].join(", ")}`);
     await fetch(`${stack.authUrl}/oauth/revoke`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: ct }) });
     await stack.acmeAuth.settled();
-    const g4 = await stack.site.publish("user:carol", "flight.gate_change", { summary: "EA210 gate A2" });
+    const g4 = await stack.site.publish(String(decodeJwt(ct).sub), "flight.gate_change", { summary: "EA210 gate A2" });
     await carolEvents.idle();
     info(`sent ${g4.sent.length}, skipped: ${g4.skipped.map((s) => s.why).join(", ")}`);
     await carolEvents.close();
@@ -564,6 +569,47 @@ async function main() {
     await expectRefusal(() => agent.call("search_flights", { from: "SFO", to: "JFK" }));
     info("refused at once, without waiting for the cache to expire; only a key can revoke itself");
 
+    part("Agents that disappear");
+
+    step("Erin's agent stops without unsubscribing: its operator shut the receiver down. Example Air ends the subscription after a day of 410s");
+    personName = "Erin";
+    const erinKey = await generateAgentKey();
+    stack.publishKey(erinKey.publicJwk);
+    const erin = new Agent(stack.operatorUrl, erinKey);
+    erin.inboxes = stack.inboxes;
+    erin.onEvent = printEvent;
+    await erin.discover(stack.siteUrl);
+    await erin.connect();
+    await erin.requestToken("user:erin", { actions: ["book_flight"], events: { "flight.gate_change": {} } }, stack.authUrl);
+    const erinSub = String(decodeJwt(erin.token!).sub);
+    stack.inboxes.close(erin.inbox!); // no events/unsubscribe, no revocation: the agent is simply gone
+    await stack.site.publish(erinSub, "flight.gate_change", { summary: "EA210 gate A4" });
+    info(`a 410 drops that one delivery (SEP-3415); the subscription stays: ${stack.site.events.ofGrant(erin.grantId!).length} left`);
+    tokenClock.advance(24 * 3_600_000);
+    const gone = await stack.site.publish(erinSub, "flight.gate_change", { summary: "EA210 gate A6" });
+    ok(`a day later, still 410: Example Air ended the subscription (ended=${gone.sent[0].ended}; defaults.gone_after, default and at most PT24H); ${stack.site.events.ofGrant(erin.grantId!).length} left`);
+    await erin.close();
+
+    step("Frank's agent goes quiet for 30 days: no refresh, no call. Acme ID lapses the grant for events and says so on its feed");
+    personName = "Frank";
+    const frankKey = await generateAgentKey();
+    stack.publishKey(frankKey.publicJwk);
+    const frank = new Agent(stack.operatorUrl, frankKey);
+    frank.inboxes = stack.inboxes;
+    frank.onEvent = printEvent;
+    await frank.discover(stack.siteUrl);
+    await frank.connect();
+    await frank.requestToken("user:frank", { actions: ["book_flight"], limits: { book_flight: { amount: 500, currency: "USD", per: "day" } }, events: { "flight.gate_change": {} } }, stack.authUrl);
+    info(`subscribed: ${[...frank.subscriptions.values()].join(", ")}; Acme ID's agent_policy_events_idle_lapse is 30 days`);
+    tokenClock.advance(31 * 86_400_000);
+    const lapsed = stack.authControls.acme.lapseIdleGrants();
+    await stack.acmeAuth.settled();
+    await frank.idle();
+    const fst = await stack.site.clientPost(stack.authUrl, "/oauth/grant-status", { grant_id: frank.grantId, resource: policy.connect.mcp });
+    ok(`grant ${frank.grantId} lapsed for events (${lapsed.includes(frank.grantId!) ? "in Acme ID's sweep" : "?"}): events=${JSON.stringify(fst.authorization_details[0].events)}, actions=${JSON.stringify(fst.authorization_details[0].actions)} unchanged; ${stack.site.events.ofGrant(frank.grantId!).length} subscriptions left at Example Air`);
+    info("the agent can ask Frank again for events (a new consent); a live agent keeps them by refreshing its token at least once in 30 days");
+    await frank.close();
+
     part("An agent on the older MCP protocol (2025-11-25)");
     step("It connects with initialize, and asks to book: the site answers error -32042 with its approval page");
     const oldKey = await generateAgentKey();
@@ -574,12 +620,21 @@ async function main() {
     await old.connect();
     info(`era ${old.era}; the extension is in the initialize result's capabilities too`);
     info(`a stateless 2025-11-25 server keeps nothing from initialize, so this agent repeats its capabilities in every request's _meta["io.modelcontextprotocol/clientCapabilities"]`);
-    await old.requestToken("user:dana", { actions: ["book_flight"], limits: { book_flight: { amount: 500, currency: "USD", per: "day" } } }, stack.authUrl);
+    await old.requestToken("user:dana", { actions: ["book_flight"], limits: { book_flight: { amount: 1000, currency: "USD", per: "day" } } }, stack.authUrl);
     personName = "Dana";
     const o1 = await expectRefusal(() => old.call("book_flight", { flight_id: "EA210" }));
     info(`our details ride in the elicitation's _meta; the proof goes back in params._meta["${EXTENSION_ID}"].confirmation`);
     const ob = await old.awaitConfirmation("book_flight", { flight_id: "EA210" }, o1.body.confirmation!);
     ok(`booked ${ob.id}: ${ob.flight_id}`);
+
+    step("Dana sets at Acme ID that approvals come to her phone. Her client can open a page, but the next ask goes to her phone only");
+    person(`at Acme ID: "send approvals to my phone"`);
+    stack.authControls.acme.setConfirmChannel(old.grantId!, "ciba");
+    await stack.acmeAuth.settled();
+    const o2 = await expectRefusal(() => old.call("book_flight", { flight_id: "EA210" }));
+    info(`one channel per confirmation: no URL elicitation this time (in-band, pushed_to ${o2.body.confirmation!.pushed_to}); the host was not asked to open a page`);
+    const ob2 = await old.awaitConfirmation("book_flight", { flight_id: "EA210" }, o2.body.confirmation!);
+    ok(`booked ${ob2.id}: ${ob2.flight_id}`);
     await old.close();
   } catch (e) {
     if (e instanceof PolicyRefused) refused(e);

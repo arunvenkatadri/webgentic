@@ -32,7 +32,9 @@
 //                           asked the MCP way (v9, §5.1): on 2026-07-28 an InputRequiredResult with a URL-mode
 //                           elicitation to the site's approval page and the proof as `requestState`; on
 //                           2025-11-25, error -32042 (URLElicitationRequiredError); to a client that can't
-//                           open a URL, an in-band `needs_confirmation` and a CIBA push through the person's AS.
+//                           open a URL, or whose person set approvals to come to their phone (v11), an
+//                           in-band `needs_confirmation` and a CIBA push through the person's AS. One
+//                           channel per confirmation, never both (v11, §5.5).
 import type { Request, Response, NextFunction } from "express";
 import { generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import { SignJWT, calculateJwkThumbprint, decodeJwt, decodeProtectedHeader, jwtVerify, type JWK, type JWTVerifyGetKey } from "jose";
@@ -125,6 +127,10 @@ export class Refusal extends Error {
 /** SPEC §7: one grant status answer. (v10 cut v9's per-answer `max_age`: the AS's metadata says it.) */
 export interface GrantStatusAnswer {
   active: boolean;
+  /**
+   * SPEC §5.1 (v11): the person as the AS names them to the site's own client. With pairwise identifiers it
+   * differs from the token's `sub`; the site uses it for the approval page's sign-in and CIBA's login_hint.
+   */
   sub?: string;
   act?: { sub?: string };
   cnf?: { jkt?: string };
@@ -149,6 +155,8 @@ export interface TrustedIssuer {
   cancelConfirmation?: (authReqId: string) => Promise<boolean>;
   /** RFC 7009: the site endpoint forwards revocations here (SPEC §7). */
   revoke: (token: string) => Promise<void>;
+  /** SPEC §5.5 (v11): the AS can push an `agent-policy-confirmation` card (it lists the type). */
+  canPush?: () => Promise<boolean>;
   /** SPEC §5.5: the site asks the person through their AS (CIBA). */
   startConfirmation: (r: ConfirmRequest) => Promise<{ authReqId: string; expiresIn: number }>;
   /** `choice`: the offer_id the person picked on a card with choices (SPEC §11.4). */
@@ -214,6 +222,8 @@ export interface GrantAnswer {
   actions: string[];
   limits: Record<string, Limit>;
   events: Record<string, EventSubscription>;
+  /** SPEC §5.5 (v11): the person set that approvals come to their phone. Not a permission: used as given. */
+  confirmChannel?: "ciba";
 }
 
 export interface Principal {
@@ -224,6 +234,8 @@ export interface Principal {
   actions: string[];
   limits: Record<string, Limit>;
   events: Record<string, EventSubscription>;
+  /** SPEC §5.5 (v11): from the newest fresh answer about the grant (the token's copy until then). */
+  confirmChannel?: "ciba";
   /** Only from `members.issuer` (SPEC §10). */
   membership?: Membership;
   /** The token's `iat` (ms, token clock): its copy of the grant is an answer given then (SPEC §7). */
@@ -270,7 +282,10 @@ export interface Caller {
 
 interface Confirmation {
   id: string;
+  /** The token's `sub`: the proof, limits and offers are bound to it. */
   sub: string;
+  /** SPEC §5.1 (v11): the person as grant status names them to this site: who must sign in on the page. */
+  personSub: string;
   jkt: string;
   agent: string;
   iss: string;
@@ -362,6 +377,8 @@ export class Gateway {
   private newDirectoryRate;
   /** SPEC §7 (v8): the newest grant status answer per grant, reused while it is fresh (the AS's max-age). */
   private grantAnswers = new Map<string, GrantAnswer>();
+  /** SPEC §5.1 (v11): grant_id -> the `sub` grant status gave this site's client (the bridge to the ID token). */
+  private personSubs = new Map<string, string>();
   /** How many times this gateway has asked grant status (tests). */
   grantStatusAsks = 0;
   /** SPEC §7: keys that revoked themselves at this site, by keyid. Refused before any directory fetch. */
@@ -588,6 +605,7 @@ export class Gateway {
       actions: details.flatMap((d) => d.actions ?? []),
       limits: Object.assign({}, ...details.map((d) => d.limits ?? {})),
       events: Object.assign({}, ...details.map((d) => d.events ?? {})),
+      confirmChannel: details.some((d) => d.confirm_channel === "ciba") ? "ciba" : undefined,
       membership: membership && this.opts.policy.members.tiers.includes(membership.tier) ? membership : undefined,
     };
     return p;
@@ -706,7 +724,8 @@ export class Gateway {
       if (msg.id === undefined) return { kind: "drop" };
       const body = err.body();
       const conf = err.reason === "needs_confirmation" ? (err.extra.confirmation as PublicConfirmation | undefined) : undefined;
-      if (conf && isTool && caller.client?.canUrl) {
+      // SPEC §5.5 (v11): a confirmation pushed to the person's phone goes out on that channel only.
+      if (conf && isTool && caller.client?.canUrl && !conf.pushed_to) {
         const { proof, ...shown } = conf;
         const message = `${this.opts.policy.site.name}: ${err.detail}. Open this page to review it.`;
         const ours = { agent_policy_refusal: { ...body.agent_policy_refusal, confirmation: shown } };
@@ -1010,7 +1029,7 @@ export class Gateway {
     const maxAgeMs = (await iss.grantMaxAgeS().catch(() => 0)) * 1000;
     const now = tokenClock.now();
     const changed = Math.max(this.grantChangedAt.get(p.grantId) ?? -Infinity, this.issuerGapAt.get(p.iss) ?? -Infinity);
-    const fromToken: GrantAnswer = { source: "token", at: p.iat, actions: p.actions, limits: p.limits, events: p.events };
+    const fromToken: GrantAnswer = { source: "token", at: p.iat, actions: p.actions, limits: p.limits, events: p.events, confirmChannel: p.confirmChannel };
     const kept = this.grantAnswers.get(p.grantId);
     const fresh = (a: GrantAnswer | undefined): a is GrantAnswer =>
       !!a && now - a.at >= -CLOCK_SKEW_S * 1000 && now - a.at < maxAgeMs && a.at >= changed;
@@ -1031,7 +1050,9 @@ export class Gateway {
         p.revoked = "at the authorization server";
         throw new Refusal("agent_revoked", "the person's grant to this agent is not active (grant status)", { grant_id: p.grantId });
       }
-      if (st.sub !== p.sub || st.act?.sub !== c.agent || st.cnf?.jkt !== c.jkt) throw new Refusal("agent_revoked", "grant status names a different person, agent or key", { grant_id: p.grantId });
+      // SPEC §7.2 (v11): the same agent and key. Not `sub`: with pairwise identifiers grant status names the
+      // person as this site's client sees them, which is what the approval page needs (§5.1).
+      if (st.act?.sub !== c.agent || st.cnf?.jkt !== c.jkt) throw new Refusal("agent_revoked", "grant status names a different agent or key", { grant_id: p.grantId });
       answer = this.keepAnswer(p.grantId, st);
     }
     p.tokenCopy = { actions: p.actions, limits: p.limits, events: p.events };
@@ -1041,12 +1062,14 @@ export class Gateway {
       p.limits = narrowLimits(p.tokenCopy.limits, answer.limits);
       p.events = narrowEvents(p.tokenCopy.events, answer.events);
     }
+    p.confirmChannel = answer.confirmChannel; // SPEC §5.5 (v11): a preference, not a permission: not narrowed
     p.current = answer;
     return answer;
   }
 
   /** Keep a grant status answer as the newest this site has about the grant (SPEC §7). */
   private keepAnswer(grantId: string, st: GrantStatusAnswer): GrantAnswer {
+    if (st.sub) this.personSubs.set(grantId, st.sub);
     const answer: GrantAnswer = {
       source: "grant_status",
       at: tokenClock.now(),
@@ -1239,14 +1262,20 @@ export class Gateway {
           ...(price ? { amount: price.amount, currency: price.currency } : {}), // always the site's own price (SPEC §5.1)
           items: text.items,
         };
+    // SPEC §5.1 (v11): grant status is the bridge between the token's `sub` and the person the site's own
+    // client knows (pairwise identifiers differ), for the page's sign-in and CIBA's login_hint.
+    const personSub = await this.personSub(p, caller);
     const request: ConfirmRequest = {
       client_id: this.opts.clientId ?? this.opts.policy.site.origin,
-      login_hint: p.sub,
+      login_hint: personSub,
       binding_message: display.summary, // SPEC §5.5: the summary only
       authorization_details: [{ type: "agent-policy-confirmation", agent: caller.agent, display }],
     };
-    // SPEC §5.5 (v9): CIBA only when the agent's client can't open the approval page.
-    const started = caller.client?.canUrl ? undefined : await iss.startConfirmation(request);
+    // SPEC §5.5 (v11): one channel per confirmation. URL elicitation where the client declared it, unless the
+    // person set at their AS that approvals come to their phone (and the AS can push a card); CIBA otherwise.
+    // Never both for one confirmation.
+    const phone = p.confirmChannel === "ciba" && (await (iss.canPush?.() ?? Promise.resolve(true)));
+    const started = caller.client?.canUrl && !phone ? undefined : await iss.startConfirmation(request);
     const id = `c_${randomUUID().slice(0, 8)}`;
     // SPEC §5.1: no later than the earliest hold_until of the offers on the card.
     const expires = Math.min(Date.now() + CONFIRMATION_TTL_MS, started ? Date.now() + started.expiresIn * 1000 : Infinity, holdUntil ?? Infinity);
@@ -1256,6 +1285,7 @@ export class Gateway {
     const c: Confirmation = {
       id,
       sub: p.sub,
+      personSub,
       jkt: caller.jkt,
       agent: caller.agent,
       iss: p.iss,
@@ -1294,6 +1324,28 @@ export class Gateway {
       confirmation: this.publicConfirmation(c),
       retry_after: this.retryAfterS, // SPEC §5.3 (v10)
     });
+  }
+
+  /**
+   * SPEC §5.1 (v11): the person as grant status names them to this site's client. Kept per grant from any
+   * grant status answer; asked once if the site has none (a fresh token copy decided the call).
+   */
+  private async personSub(p: Principal, c: Signed): Promise<string> {
+    const known = this.personSubs.get(p.grantId);
+    if (known) return known;
+    let st: GrantStatusAnswer;
+    try {
+      this.grantStatusAsks++;
+      st = await this.issuers.get(p.iss)!.grantStatus(p.grantId, this.opts.policy.connect.mcp);
+    } catch {
+      throw new Refusal("grant_status_unavailable", "the person's authorization server did not answer grant status, so the site can't tell who must approve; try again shortly", { checked_against: "grant_status", retry_after: 5 });
+    }
+    if (!st.active || !st.sub || st.act?.sub !== c.agent || st.cnf?.jkt !== c.jkt) {
+      p.revoked = "at the authorization server";
+      throw new Refusal("agent_revoked", "the person's grant to this agent is not active (grant status)", { grant_id: p.grantId });
+    }
+    this.keepAnswer(p.grantId, st);
+    return st.sub;
   }
 
   /** SPEC §5.1 (v9): what the agent is told. `proof` goes in MRTR `requestState`, or in the body for `_meta`. */
@@ -1506,10 +1558,10 @@ export class Gateway {
       if (!c) return void res.status(404).json({ error: "not_found" });
       const session = this.opts.approvalSession?.who(req);
       if (!session || session.iss !== c.iss) {
-        if (this.opts.approvalSession) return void (await this.opts.approvalSession.signIn(req, res, { iss: c.iss, sub: c.sub, returnTo: req.originalUrl }));
+        if (this.opts.approvalSession) return void (await this.opts.approvalSession.signIn(req, res, { iss: c.iss, sub: c.personSub, returnTo: req.originalUrl }));
         return void res.status(401).json({ error: "sign_in", detail: `Sign in with ${this.opts.policy.site.name} (or your own account provider) to review this request.` });
       }
-      if (session.sub !== c.sub) return void res.status(403).json({ error: "wrong_person", detail: "This request is for someone else. Sign in as the person it is for." });
+      if (session.sub !== c.personSub) return void res.status(403).json({ error: "wrong_person", detail: "This request is for someone else. Sign in as the person it is for." });
       await this.refresh(c);
       if (c.status === "cancelled") return void res.status(410).json({ id: c.id, status: c.status, outcome: "Cancelled by the agent. Nothing was done, and nothing here can approve it." });
       if (req.method === "POST") {
@@ -1536,7 +1588,8 @@ export class Gateway {
     const iss = this.issuers.get(g.iss);
     const st: GrantStatusAnswer = iss ? await iss.grantStatus(g.grantId, this.opts.policy.connect.mcp) : { active: false };
     if (!st.active) return { active: false, why: "the authorization server says the grant is not active" };
-    if (st.sub !== g.sub || st.act?.sub !== g.agent || st.cnf?.jkt !== g.jkt) return { active: false, why: "the grant status names a different person, agent or key" };
+    // SPEC §11.1 (v11): the same agent and key (not `sub`: with pairwise identifiers it is the site's own).
+    if (st.act?.sub !== g.agent || st.cnf?.jkt !== g.jkt) return { active: false, why: "the grant status names a different agent or key" };
     // SPEC §7: what the grant allows now (the person may have changed it at their AS since the last token).
     // Deliveries always ask afresh (v8); the answer is the newest this site has, so calls may reuse it.
     const answer = this.keepAnswer(g.grantId, st);
@@ -1624,6 +1677,7 @@ function detailsOf(details: AgentPolicyDetails[] | undefined) {
     actions: d.flatMap((x) => x.actions ?? []),
     limits: Object.assign({}, ...d.map((x) => x.limits ?? {})) as Record<string, Limit>,
     events: Object.assign({}, ...d.map((x) => x.events ?? {})) as Record<string, EventSubscription>,
+    confirmChannel: d.some((x) => x.confirm_channel === "ciba") ? ("ciba" as const) : undefined,
   };
 }
 

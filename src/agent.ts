@@ -276,7 +276,7 @@ export class Agent implements InboxHandler {
         ? []
         : [{ id: EXTENSION_ID, setup: (ctx) => void ctx.capability({ revision: EXTENSION_REVISION }) }]; // SPEC §0
     this.client = new Client(
-      { name: "demo-agent", version: "0.11.0" },
+      { name: "demo-agent", version: "0.12.0" },
       {
         versionNegotiation: { mode: this.options.era === "legacy" ? "legacy" : "auto" },
         capabilities: this.options.urlElicitation === false ? {} : { elicitation: { url: {} } },

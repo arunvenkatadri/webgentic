@@ -1,6 +1,20 @@
 # Agent Policy: changelog
 
-The change tables of earlier drafts, newest first. The current draft's own table ("What changed from v9") is at the top of [SPEC.md](SPEC.md). Section numbers in each table are those of the draft it describes, and the mechanisms it names may since have changed or gone: v9 rebuilt Agent Policy on MCP's URL-mode elicitation and Events extension, so `status_url`, inboxes and the `Agent-Policy-*` headers in the tables before it no longer exist.
+The change tables of earlier drafts, newest first. The current draft's own table ("What changed from v10") is at the top of [SPEC.md](SPEC.md). Section numbers in each table are those of the draft it describes, and the mechanisms it names may since have changed or gone: v9 rebuilt Agent Policy on MCP's URL-mode elicitation and Events extension, so `status_url`, inboxes and the `Agent-Policy-*` headers in the tables before it no longer exist.
+
+## v10 (agent-policy/0.11): what changed from v9
+v10 closed the design gaps building v9 found, mostly by cutting: four mechanisms went (rows 1, 4, 6, 7) and one rule was relaxed (row 3).
+
+| # | v9 | v10 |
+|---|---|---|
+| 1 | A host that couldn't tell the person was back from the approval page retried with blind backoff, and a site MAY hold a pending retry open | §5.3: every pending ask carries `retry_after`, the least time a client with no word from its host waits before retrying. **Cut:** the site's hold of the retry. §5.6 item 1 records the missing "pending, retry after" result |
+| 2 | A grant-change feed that died silently looked like a quiet one, so a site could rely on kept answers for up to 15 minutes after it died | §7.3: the site refreshes its feed subscription at least once a minute, and the feed is live only until a minute after the last refresh that found the subscription in place; one the AS creates again (it challenges the endpoint again) is a gap. §11.6 item 10 |
+| 3 | Agent subscriptions lapsed with their TTL unless a live agent refreshed them | §11.1: the grant bounds a subscription's life, so a site SHOULD grant no expiry (`refreshBefore: null`), and otherwise the longest it can; an agent refreshes only before a `refreshBefore` it was given. **Cut:** "a TTL of at least a day". §11.6 item 1 |
+| 4 | A stateless 2025-11-25 server remembered each agent key's `initialize` capabilities | §0: a server reads the capabilities from the request; on 2025-11-25 a client that knows the extension repeats them in `_meta["io.modelcontextprotocol/clientCapabilities"]`, and one that shows none counts as having no URL elicitation. **Cut:** the per-key memory. §5.6 item 8 |
+| 5 | The approval page was to sign the person in at their AS, without saying how | §5.1: OpenID Connect at the grant's issuer, as the client the site already is (§5.5), with the `claims` parameter asking for the grant's `sub` (OIDC Core §5.5.1); the AS uses one `sub` for the person in the grant's tokens, grant status and the ID tokens it gives the site. §5.6 item 4 |
+| 6 | A `410` from a closed receiver ended its subscription, a departure from SEP-3415 | §11.1: **cut**. A `410` drops that one delivery, as SEP-3415 says; the agent ends its subscriptions with `events/unsubscribe`, which its key-bound refresh token always lets it do; a site MAY end a subscription whose receiver keeps answering `410`. §11.6 item 3 |
+| 7 | A grant status answer carried a `max_age` beside the AS's `agent_policy_grant_max_age`: two places for one number | §7.1, §7.2: **cut** from the answer; the AS metadata, refetched at least every 5 minutes, is the one place |
+| 8 | Editorial | §0: `revision` is the version in `spec`. §5.1: the page's look is the site's own; only its outcomes are specified. §7.3: the feed token's scope is `agent_policy.grant_events`. §11.2: the agent's `expires` check is what counts. The older change tables moved to CHANGELOG.md |
 
 ## v9 (agent-policy/0.10): what changed from v8
 | # | v8 | v9 |
