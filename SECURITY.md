@@ -2,7 +2,7 @@
 
 ## Status: draft, not for production
 
-This repository is a **reference demo for a draft proposal** ([SPEC.md](SPEC.md), `agent-policy/0.8`).
+This repository is a **reference demo for a draft proposal** ([SPEC.md](SPEC.md), `agent-policy/0.10`).
 It exists so that people can read, run and criticise the design. Do not deploy it or copy it into a
 production system:
 
@@ -11,11 +11,12 @@ production system:
 - Both authorization servers (the person's own "Acme ID" and Example Air's loyalty sign-in) are **fakes**:
   no login and no real consent screen. The site authenticates to them with `private_key_jwt`, but its
   client_id is an http URL on localhost, and the loyalty member list is hard-coded.
-- The agent's event inbox and the site's event outbox are in-memory demos: no persistence, no queue, and
+- The agent's event receivers and the site's Events subscriptions (the MCP SDK's in-memory store) are demos: no persistence, no queue, and
   the agent's offer handling is scripted code, not a language model. The prompt-injection examples show
   where the text arrives, not that a model would resist it.
 - The agent operator's https identity is mapped to a local http server (SPEC §9). A real site must never
   accept such a mapping.
+- The approval page's "signed-in person" is a request header the demo sets (`x-demo-person`), a stand-in for a real sign-in session; the site's grant-change webhook URL and its approval page are http on loopback (the AS accepts the webhook only because the demo lists the site in its Events `trustedOrigins`; SPEC §9).
 - Signed key-directory responses, token status lists, refresh-token rotation, AP2 mandates, MCP CIMD and C2PA checks are not
   implemented (see "Not implemented" in the README).
 - The draft itself is still changing. A security property it claims may not hold yet; the README's

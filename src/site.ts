@@ -1,20 +1,23 @@
 // The "Example Air" site: policy file, protected resource metadata, media index, MCP endpoint behind
-// the gateway, confirmation status, revoke, the loyalty sign-in (SPEC §10, mounted on the site's own
-// origin), and the event outbox (SPEC §11).
+// the gateway (advertising the Agent Policy extension and the Events extension, SPEC §0), the approval
+// page that URL-mode elicitation opens (SPEC §5.1), revoke, the loyalty sign-in (SPEC §10, mounted on the
+// site's own origin), event delivery (SPEC §11), and its subscription to each AS's grant-change feed (§7.3).
 import express, { type Router } from "express";
 import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { HTTP_MESSAGE_SIGNATURES_DIRECTORY } from "web-bot-auth";
+import { createMcpHandler, InMemoryTransport, type ServerExtension } from "@modelcontextprotocol/server";
+import { toNodeHandler } from "@modelcontextprotocol/node";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { generateWebhookSecret, verifyWebhookRequest } from "@modelcontextprotocol/client/ext/events";
+import { SubscribeEventsResultSchema } from "@modelcontextprotocol/core/ext/events";
 import { SignJWT, createRemoteJWKSet, importJWK, type JWK } from "jose";
 import { randomUUID } from "node:crypto";
-import { buildPolicy, isoDuration, type AgentPolicy, type OfferFacts } from "./policy.ts";
-import { Gateway, type Caller, type GrantSeen, type TrustedIssuer } from "./gateway.ts";
+import { EXTENSION_ID, EXTENSION_REVISION, buildPolicy, isoDuration, type AgentPolicy, type OfferFacts } from "./policy.ts";
+import { Gateway, type GrantSeen, type TrustedIssuer } from "./gateway.ts";
 import { convert, createMcpServer, describe, FLIGHTS, quote, Store, type Flight } from "./mcp.ts";
 import { generateAgentKey, sha256Hex } from "./keys.ts";
-import { EventOutbox, type DeliveryResult, type SiteEvent } from "./events.ts";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createSiteEvents, type Attempt, type DeliveryResult, type SiteEvent } from "./events.ts";
+import { GRANT_CHANGED_EVENT, GRANT_EVENTS_MAX_AGE_S } from "./auth-server.ts";
 import { AGENTS_JSON_PATH, AGENTS_TXT_PATH, buildAgentsJson, renderAgentsTxt, type AgentsJson, type ToolInfo } from "./agents-txt.ts";
 
 const IMG_DIR = fileURLToPath(new URL("../public/img/", import.meta.url));
@@ -89,9 +92,15 @@ export interface SiteOptions {
   /** fetch with the demo's https-operator → localhost mapping (key directories and inboxes). */
   netFetch?: typeof fetch;
   unsigned?: AgentPolicy["defaults"]["unsigned"];
-  /** First event-delivery retry delay (doubles each time). */
+  /** First event-delivery retry delay (doubles each time, four retries). */
   retryBaseMs?: number;
-  onDeliveryAttempt?: ConstructorParameters<typeof EventOutbox>[0]["onAttempt"];
+  onDeliveryAttempt?: (a: Attempt, nextDelayMs?: number) => void;
+  /** SPEC §7.3 (v9): subscribe to each AS's grant-change feed, where it has one (default true). */
+  grantEvents?: boolean;
+  /** SPEC §5.2 (MAY): hold a retry whose confirmation is pending (default 0). */
+  retryHoldMs?: number;
+  /** Told of each grant-change event the site receives (the demo prints them). */
+  onGrantChanged?: (e: { grant_id: string; change: string; changed_at: string }, issuer: string) => void;
   /** SPEC §3.2 (MAY): how often, per IP address, an unverified request may make the gateway fetch a key directory. */
   directoryFetchRate?: string;
   /** SPEC §3.2: the least time between two fetches of one key directory (default 1000 ms). */
@@ -133,11 +142,20 @@ async function makeClient(clientId: string): Promise<{ post: ClientPost; jwk: JW
  * The site's client for one authorization server (fixed paths: the demo controls both fake ASes). Every
  * call but revocation is authenticated as the site's registered client (SPEC §5.5, §7).
  */
-function trustedIssuer(issuer: string, post: ClientPost): TrustedIssuer {
-  let metadata: Promise<Record<string, unknown>> | undefined;
-  const meta = () => (metadata ??= fetch(`${issuer}/.well-known/oauth-authorization-server`).then((r) => r.json() as Promise<Record<string, unknown>>));
+/** v9 (SPEC §7): how long the site keeps an AS's RFC 8414 metadata before fetching it again. */
+const METADATA_MAX_AGE_MS = 300_000;
+
+function trustedIssuer(issuer: string, post: ClientPost, feed: { live: Set<string> }): TrustedIssuer & { metadata: () => Promise<Record<string, unknown>> } {
+  let metadata: { at: number; doc: Promise<Record<string, unknown>> } | undefined;
+  const meta = () => {
+    if (!metadata || Date.now() - metadata.at > METADATA_MAX_AGE_MS) {
+      metadata = { at: Date.now(), doc: fetch(`${issuer}/.well-known/oauth-authorization-server`).then((r) => r.json() as Promise<Record<string, unknown>>) };
+    }
+    return metadata.doc;
+  };
   return {
     issuer,
+    metadata: meta,
     keys: createRemoteJWKSet(new URL(`${issuer}/jwks.json`)),
     introspect: async (token) => (await post(issuer, "/oauth/introspect", { token })).active === true,
     // SPEC §7 grant status, by grant_id: still answers after the grant's tokens have expired.
@@ -146,14 +164,17 @@ function trustedIssuer(issuer: string, post: ClientPost): TrustedIssuer {
       if (typeof r?.active !== "boolean") throw new Error(`grant status: ${r?.error ?? "no answer"}`);
       return r;
     },
-    // SPEC §7 (v8): how long an answer about a grant may be relied on (at most 60 s; 60 if not given).
+    // SPEC §7: how long an answer about a grant may be relied on (at most 60 s; 60 if not given). v9 (§7.3):
+    // while the site's grant-change subscription at this AS is live, the AS's longer events max-age.
     grantMaxAgeS: async () => {
-      const v = (await meta()).agent_policy_grant_max_age;
+      const m = await meta();
+      if (feed.live.has(issuer) && typeof m.agent_policy_grant_events_max_age === "number") return Math.min(GRANT_EVENTS_MAX_AGE_S, Math.max(0, m.agent_policy_grant_events_max_age));
+      const v = m.agent_policy_grant_max_age;
       return Math.min(60, Math.max(0, typeof v === "number" ? v : 60));
     },
     // SPEC §5.5 (v8): withdraw the card from the person's app. False if the AS has no cancel endpoint.
     cancelConfirmation: async (authReqId) => {
-      const endpoint = (await fetch(`${issuer}/.well-known/oauth-authorization-server`).then((r) => r.json() as Promise<Record<string, unknown>>)).agent_policy_backchannel_cancel_endpoint;
+      const endpoint = (await meta()).agent_policy_backchannel_cancel_endpoint;
       if (typeof endpoint !== "string") return false;
       const r = await post(issuer, new URL(endpoint).pathname, { auth_req_id: authReqId }).catch(() => undefined);
       return r?.status === "cancelled";
@@ -174,6 +195,16 @@ function trustedIssuer(issuer: string, post: ClientPost): TrustedIssuer {
 
 export async function createSite(opts: SiteOptions) {
   const policy = buildPolicy(opts.origin, { unsigned: opts.unsigned });
+  /**
+   * SPEC §0 (v9): the Agent Policy extension, advertised in `server/discover` (2026-07-28) and `initialize`
+   * (2025-11-25). Its settings: the revision, and where the policy file is. It adds no methods.
+   */
+  const agentPolicyExtension: ServerExtension = {
+    id: EXTENSION_ID,
+    setup(ctx) {
+      ctx.capability({ revision: EXTENSION_REVISION, policy: `${opts.origin}/.well-known/agent-policy.json` });
+    },
+  };
   const clientId = `${opts.origin}${CLIENT_METADATA_PATH}`;
   const client = await makeClient(clientId);
   const store = new Store();
@@ -184,14 +215,21 @@ export async function createSite(opts: SiteOptions) {
     if (!res.ok) throw new Error(`key directory ${url} returned ${res.status}`);
     return (await res.json()) as OperatorDirectory;
   };
-  /** Grants seen in verified tokens: their inboxes and which types the person allowed (SPEC §11.1). */
+  /** Grants seen in verified tokens, and which types the person allowed (SPEC §11.1). */
   const grants = new Map<string, GrantSeen>();
-  /** Inboxes that answered 410 Gone: never sent to again (SPEC §11.1). */
-  const closedInboxes = new Set<string>();
+  /** SPEC §7.3 (v9): the ASes whose grant-change feed this site is subscribed to, with no gap since. */
+  const feed = { live: new Set<string>() };
+  const issuers = [opts.origin, ...opts.externalIssuers].map((i) => trustedIssuer(i, client.post, feed));
+
+  // SPEC §11 (v9): the Events extension, one emit-only type per event type in the policy.
+  const base = opts.retryBaseMs ?? 200;
+  const events = createSiteEvents({ policy, fetch: netFetch, retryDelaysMs: [base, base * 2, base * 4, base * 8], onAttempt: opts.onDeliveryAttempt });
 
   const gateway = new Gateway({
     policy,
-    issuers: [opts.origin, ...opts.externalIssuers].map((i) => trustedIssuer(i, client.post)),
+    issuers,
+    retryHoldMs: opts.retryHoldMs,
+    onRevoke: async (grantId) => void (await events.terminate(grantId, "the person revoked this grant")),
     directoryFetchRate: opts.directoryFetchRate,
     directoryRefetchMs: opts.directoryRefetchMs,
     newDirectoryRate: opts.newDirectoryRate,
@@ -203,15 +241,12 @@ export async function createSite(opts: SiteOptions) {
     onGrant: (g) => grants.set(g.grantId, g),
   });
 
-  // SPEC §11.3: the site's own event-signing key, in its own key directory.
-  const eventKey = await generateAgentKey();
-  const outbox = new EventOutbox({ key: eventKey, fetch: netFetch, baseDelayMs: opts.retryBaseMs ?? 200, onAttempt: opts.onDeliveryAttempt });
-
   /**
-   * Send an event to every grant of `sub` that asked for this type, at that grant's private inbox
-   * (SPEC §11.1). Before each delivery, check the grant is still active: this site's revocation list,
-   * then the AS's grant status (by grant_id, so it works after the grant's tokens have expired). Offers are made per grant, bound to `sub`, `grant_id` and the exact arguments.
-   * `skipGrantCheck` exists only to show what a closed inbox answers (a site MUST NOT skip the check).
+   * Send an event to every grant of `sub` that has a subscription for this type (SPEC §11.1). Before each
+   * event, check the grant is still active: this site's revocation list, then the AS's grant status (by
+   * grant_id, so it works after the grant's tokens have expired). A grant found inactive has its
+   * subscriptions ended (`terminated`). Offers are made per grant, bound to `sub`, `grant_id` and the exact
+   * arguments. `skipGrantCheck` exists only to show what a closed receiver answers (a site MUST NOT skip it).
    */
   async function publish(
     sub: string,
@@ -220,25 +255,21 @@ export async function createSite(opts: SiteOptions) {
   ): Promise<{ sent: DeliveryResult[]; skipped: Skipped[]; events: SiteEvent[] }> {
     const sent: DeliveryResult[] = [];
     const skipped: Skipped[] = [];
-    const events: SiteEvent[] = [];
+    const made: SiteEvent[] = [];
     if (!policy.events[type]) throw new Error(`${type} is not in agent-policy.json events`);
     const { offers = [], ttlMs = 60_000, skipGrantCheck = false, ...rest } = e;
     const expires = new Date(Date.now() + ttlMs).toISOString();
     for (const g of grants.values()) {
       if (g.sub !== sub) continue;
-      const inbox = g.events[type]?.inbox;
-      if (!inbox) {
-        skipped.push({ grant_id: g.grantId, why: `the person did not ask for ${type}` });
-        continue;
-      }
-      if (closedInboxes.has(inbox)) {
-        skipped.push({ grant_id: g.grantId, why: "the inbox is closed (410 Gone)" });
+      if (!events.ofGrant(g.grantId).some((s) => s.type === type)) {
+        skipped.push({ grant_id: g.grantId, why: `no subscription for ${type}` });
         continue;
       }
       if (!skipGrantCheck) {
         const check = await gateway.grantActive(g);
         if (!check.active) {
-          skipped.push({ grant_id: g.grantId, why: check.why! });
+          await events.terminate(g.grantId, `grant ${check.why}`);
+          skipped.push({ grant_id: g.grantId, why: `${check.why}; its subscriptions were ended` });
           continue;
         }
         // SPEC §7: grant status says what the grant allows now; the copy from the last token may be old.
@@ -248,8 +279,8 @@ export async function createSite(opts: SiteOptions) {
         }
       }
       const allowedOffers = policy.events[type].offers ?? [];
-      const event_id = outbox.newEventId();
-      const event = outbox.newEvent({
+      const event_id = `ev_${randomUUID().slice(0, 8)}`;
+      const event = events.newEvent({
         ...rest,
         event_id,
         type,
@@ -265,12 +296,10 @@ export async function createSite(opts: SiteOptions) {
             return { offer_id: made.offer_id, action: o.action, args: o.args, price: o.price, hold_until: made.hold_until, facts: o.facts, display: o.display };
           }),
       } as Omit<SiteEvent, "occurred_at">);
-      events.push(event);
-      const d = await outbox.deliver(event, inbox);
-      if (d.gone) closedInboxes.add(inbox);
-      sent.push(d);
+      made.push(event);
+      sent.push(await events.deliver(event));
     }
-    return { sent, skipped, events };
+    return { sent, skipped, events: made };
   }
 
   const HHMM = (iso: string) => iso.slice(11, 16);
@@ -340,7 +369,7 @@ export async function createSite(opts: SiteOptions) {
    * agent does when a hand-written agents.txt disagrees (agent-policy.json wins).
    */
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
-  const toolServer = createMcpServer(store, media);
+  const toolServer = createMcpServer(store, media, [agentPolicyExtension]);
   await toolServer.connect(serverSide);
   const toolClient = new Client({ name: "agents-txt-generator", version: "1.0.0" });
   await toolClient.connect(clientSide);
@@ -349,7 +378,64 @@ export async function createSite(opts: SiteOptions) {
   const agentsJson = buildAgentsJson(policy, tools, { tokenEndpoint: `${opts.origin}/oauth/token` });
   const agentsTxt = { json: agentsJson as AgentsJson, override: undefined as AgentsJson | undefined };
 
+  /**
+   * SPEC §7.3 (v9): subscribe, by webhook, to the grant-change feed of every AS that has one. The site is an
+   * MCP client of the AS here, authenticated with a client_credentials token (private_key_jwt).
+   */
+  const grantFeedSecrets = new Map<string, string[]>();
+  const pendingSecrets = new Set<string>();
+  const grantFeedUrl = `${opts.origin}/agent-policy/grant-events`;
+  async function subscribeGrantEvents() {
+    for (const iss of issuers) {
+      const m = await iss.metadata();
+      const endpoint = m.agent_policy_grant_events_endpoint;
+      if (typeof endpoint !== "string") continue;
+      let token: string | undefined;
+      const authed: typeof fetch = async (input, init) => {
+        token ??= (await client.post(iss.issuer, "/oauth/token", { grant_type: "client_credentials" })).access_token;
+        const headers = new Headers(init?.headers);
+        headers.set("authorization", `Bearer ${token}`);
+        return fetch(input, { ...init, headers });
+      };
+      const mcp = new Client({ name: `${policy.site.name} grant feed`, version: "0.10.0" }, { versionNegotiation: { mode: { pin: "2026-07-28" } } });
+      await mcp.connect(new StreamableHTTPClientTransport(new URL(endpoint), { fetch: authed }));
+      const secret = generateWebhookSecret();
+      pendingSecrets.add(secret);
+      const sub = await mcp.request(
+        { method: "events/subscribe", params: { name: GRANT_CHANGED_EVENT, arguments: {}, delivery: { mode: "webhook", url: grantFeedUrl, secret } } } as any,
+        SubscribeEventsResultSchema,
+      );
+      pendingSecrets.delete(secret);
+      grantFeedSecrets.set(sub.id, [secret]);
+      feedIssuer.set(sub.id, iss.issuer);
+      feed.live.add(iss.issuer);
+      await mcp.close();
+    }
+  }
+  const feedIssuer = new Map<string, string>();
+
   const app = express();
+  // SPEC §7.3 (v9): the AS's signed grant-change webhooks (Standard Webhooks, checked by the SDK).
+  app.post("/agent-policy/grant-events", express.raw({ type: "*/*" }), async (req, res) => {
+    const request = new Request(grantFeedUrl, { method: "POST", headers: req.headers as Record<string, string>, body: req.body instanceof Buffer ? req.body : Buffer.alloc(0) });
+    const v = await verifyWebhookRequest(request, { forSubscription: (id) => grantFeedSecrets.get(id), pending: () => pendingSecrets });
+    if (v.kind === "event") {
+      const e = v.event.data as { grant_id: string; change: string; changed_at: string };
+      gateway.grantChanged(e.grant_id, Date.parse(e.changed_at));
+      // SPEC §11.1: a revoked grant's event subscriptions end now, not at the next delivery.
+      if (e.change === "revoked") await events.terminate(e.grant_id, "the grant was revoked at the authorization server");
+      opts.onGrantChanged?.(e, feedIssuer.get(v.subscriptionId) ?? "?");
+    } else if (v.kind === "gap" || v.kind === "terminated") {
+      // A gap or an end: changes may have been missed, so nothing kept is fresh any more.
+      const iss = feedIssuer.get(v.subscriptionId);
+      if (iss) {
+        gateway.dropAnswers(iss);
+        if (v.kind === "terminated") feed.live.delete(iss);
+      }
+    }
+    const r = "response" in v && v.response ? v.response : new Response(null, { status: 200 });
+    res.status(r.status).set(Object.fromEntries(r.headers)).send(Buffer.from(await r.arrayBuffer()));
+  });
   // Keep the raw body: the gateway checks it against the signed Content-Digest.
   app.use(express.json({ verify: (req, _res, buf) => ((req as any).rawBody = buf) }));
   app.use(express.urlencoded({ extended: false }));
@@ -387,10 +473,6 @@ export async function createSite(opts: SiteOptions) {
       authorization_details_types_supported: ["agent-policy"],
     });
   });
-  // SPEC §11.3: the key the site signs events with. Agents fetch it from the origin they hold the grant with.
-  app.get(HTTP_MESSAGE_SIGNATURES_DIRECTORY, (_req, res) => {
-    res.type("application/http-message-signatures-directory+json").send(JSON.stringify({ keys: [eventKey.publicJwk] }));
-  });
   app.get("/.well-known/media-index.json", (_req, res) => {
     res.json(buildMediaIndex());
   });
@@ -398,34 +480,23 @@ export async function createSite(opts: SiteOptions) {
   app.get("/agent-terms", (_req, res) => {
     res.type("text").send("Example Air agent terms: demo only.");
   });
-  // SPEC §5.5 link fallback: the person must sign in on this page. Sign-in is not built in the demo.
-  app.get("/approve/:id", (req, res) => {
-    // SPEC §5.5 (v8): a cancelled confirmation's page says so; nothing on it can approve.
-    if (gateway.confirmationState(String(req.params.id)) === "cancelled") {
-      res.status(410).type("text").send("This request was cancelled by the agent. There is nothing to approve.");
-      return;
-    }
-    res.status(401).type("text").send("Sign in with Example Air (or your own account provider) to review this request. Not implemented in the demo.");
-  });
+  // SPEC §5.1 (v9): the approval page a URL-mode elicitation opens. The person signs in here (the demo
+  // stands in for the session with an `x-demo-person` header) and must be the person the request is for.
+  app.get("/approve/:id", gateway.approvalPage());
+  app.post("/approve/:id", gateway.approvalPage());
   app.post("/agent-policy/revoke", gateway.revokeHandler());
-  app.get("/agent-policy/confirmations/:id", gateway.statusHandler());
-  app.delete("/agent-policy/confirmations/:id", gateway.cancelHandler()); // SPEC §5.2: the agent cancels
 
-  // MCP over streamable HTTP, stateless: one server + transport per request, with the gateway in between.
-  app.all("/mcp", gateway.middleware(), async (req, res) => {
-    const server = createMcpServer(store, media);
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-    res.on("close", () => {
-      transport.close();
-      server.close();
-    });
-    await server.connect(transport);
-    gateway.guard(transport, (req as any).caller as Caller, (req as any).auth.extra);
-    await transport.handleRequest(req, res, req.body);
-  });
+  // MCP over streamable HTTP, both eras (2026-07-28, and 2025-11-25 statelessly), with the gateway in front.
+  const mcp = toNodeHandler(createMcpHandler(() => createMcpServer(store, media, [agentPolicyExtension, events.extension])));
+  app.all("/mcp", gateway.mcpHandler((req, res, body) => mcp(req, res, body)));
 
   // "Sign in with Example Air": the loyalty AS on the site's own origin (SPEC §10).
   app.use(opts.memberAuth);
 
-  return { app, policy, gateway, store, grants, closedInboxes, publish, disrupt, cancelFlight, eventKey, outbox, clientId, clientPost: client.post, agentsTxt, tools };
+  // After the server listens (the AS checks the webhook URL with a challenge): the stack calls `start`.
+  const start = async () => {
+    if (opts.grantEvents !== false) await subscribeGrantEvents();
+  };
+
+  return { app, start, policy, gateway, store, grants, events, feed, publish, disrupt, cancelFlight, clientId, clientPost: client.post, agentsTxt, tools };
 }

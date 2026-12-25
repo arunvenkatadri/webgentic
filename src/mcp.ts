@@ -2,8 +2,8 @@
 // Tool names match the `actions` keys in agent-policy.json and resource templates match `resources`
 // (SPEC.md §2). The MCP server knows nothing about policy: the gateway in front of it enforces the rules
 // and passes the verified person/agent (and membership, SPEC §10) in `authInfo`.
-import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { z } from "zod";
+import { McpServer, ResourceTemplate, type ServerExtension } from "@modelcontextprotocol/server";
+import * as z from "zod/v4";
 import type { Membership } from "./auth-server.ts";
 
 export interface Flight {
@@ -156,9 +156,13 @@ interface Who {
   price?: { amount: number; currency: string };
 }
 
-export function createMcpServer(store: Store, media: { uri: string; index: () => unknown }) {
-  const server = new McpServer({ name: "example-air", version: "0.9.0" });
-  const who = (extra: { authInfo?: { extra?: Record<string, unknown> } }) => (extra.authInfo?.extra ?? {}) as Who;
+/**
+ * `extensions`: the MCP extensions this server advertises (SPEC §0: Agent Policy itself, and the Events
+ * extension for §11). The tools never look at them.
+ */
+export function createMcpServer(store: Store, media: { uri: string; index: () => unknown }, extensions: ServerExtension[] = []) {
+  const server = new McpServer({ name: "example-air", version: "0.10.0" }, { extensions });
+  const who = (ctx: { http?: { authInfo?: { extra?: Record<string, unknown> } } }) => (ctx.http?.authInfo?.extra ?? {}) as Who;
   const mine = (id: string, w: Who) => {
     const b = store.bookings.get(id);
     return b && b.passenger === w.sub && b.status === "confirmed" ? b : undefined;
@@ -168,7 +172,7 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
     "search_flights",
     {
       description: "Search Example Air flights. Prices are in USD.",
-      inputSchema: { from: z.string(), to: z.string(), date: z.string().optional() },
+      inputSchema: z.object({ from: z.string(), to: z.string(), date: z.string().optional() }),
       annotations: { readOnlyHint: true },
     },
     async ({ from, to, date }) =>
@@ -179,7 +183,7 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
     "book_flight",
     {
       description: "Book a seat on a flight for the signed-in person. Charges the flight price.",
-      inputSchema: { flight_id: z.string() },
+      inputSchema: z.object({ flight_id: z.string() }),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async ({ flight_id }, extra) => {
@@ -205,7 +209,7 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
     "change_seat",
     {
       description: "Move the signed-in person to another seat on one of their bookings.",
-      inputSchema: { booking_id: z.string(), seat: z.string() },
+      inputSchema: z.object({ booking_id: z.string(), seat: z.string() }),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async ({ booking_id, seat }, extra) => {
@@ -220,7 +224,7 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
     "request_upgrade",
     {
       description: `Members only: upgrade one of the signed-in person's bookings to the next cabin (${UPGRADE_PRICE} USD unless offered for less).`,
-      inputSchema: { booking_id: z.string() },
+      inputSchema: z.object({ booking_id: z.string() }),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async ({ booking_id }, extra) => {
@@ -238,7 +242,7 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
     "rebook",
     {
       description: "Move one of the signed-in person's bookings to another flight from the same airport.",
-      inputSchema: { booking: z.string(), flight: z.string() },
+      inputSchema: z.object({ booking: z.string(), flight: z.string() }),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     async ({ booking, flight }, extra) => {
@@ -257,7 +261,7 @@ export function createMcpServer(store: Store, media: { uri: string; index: () =>
     "cancel_booking",
     {
       description: "Cancel one of the signed-in person's bookings.",
-      inputSchema: { booking_id: z.string() },
+      inputSchema: z.object({ booking_id: z.string() }),
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     async ({ booking_id }, extra) => {

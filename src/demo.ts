@@ -1,19 +1,20 @@
 // npm run demo [-- --confirm=auto|prompt] [-- --consent=yes|no]
 //
-// An airline day with Agent Policy (agent-policy/0.9) at Example Air, printing each step:
-//   Alice, a gold Example Air Miles member, has her agent book a flight and change her seat with no prompt,
-//   then stops letting it book at her AS (v8: the site checks what she allows now, not the token's copy).
-//   Example Air then reaches her agent at the private inbox it made for this grant: a cancellation whose
-//   offers go to her (she picks one on Example Air's card: one touch), a second one her own conditions let
-//   the agent accept alone, a diversion outside those conditions (back to her), a delay inside her old rule
-//   after she has turned automatic rebooking off at her AS (the site checks her current rules, so it goes
-//   to her), a paid upgrade the site
-//   refuses to let the agent accept alone, and a free upgrade that arrives after her access token has
-//   expired (the site checks the grant, not the token; the agent refreshes with its key-bound refresh token
-//   and accepts). Carol is not a member, and her agent is
-//   refused an upgrade; she cancels a seat change in chat and the card leaves her phone (v8). Alice
-//   disconnects: the grant is revoked and the inbox closes, so the site stops.
-//   A second agent finds the policy through the site's agents.txt; the compromised key revokes itself.
+// An airline day with Agent Policy (agent-policy/0.10, an MCP extension) at Example Air, printing each step:
+//   Alice, a gold Example Air Miles member, has her agent book a flight (Example Air asks her through MCP's
+//   URL-mode elicitation: its own approval page; the proof is the MRTR requestState) and change her seat
+//   with no prompt, then stops letting it book at her AS (the site checks what she allows now).
+//   Example Air then reaches her agent through MCP Events webhook subscriptions, one per grant and event
+//   type: a cancellation whose offers go to her (she picks one on Example Air's page: one touch; the site
+//   answers offer_chosen), a second one her own conditions let the agent accept alone, a diversion outside
+//   those conditions (back to her), a delay inside her old rule after she has turned automatic rebooking
+//   off at her AS (so it goes to her), a paid upgrade the site refuses to let the agent accept alone, and a
+//   free upgrade that arrives after her access token has expired. Carol is not a member, and her agent has
+//   no screen (no URL elicitation): Example Air pushes a card to her phone through Acme ID (CIBA), and
+//   Acme ID tells Example Air when she changes her grant (its MCP Events grant-change feed). She cancels a
+//   seat change in chat and the card leaves her phone. Alice disconnects: the agent unsubscribes and
+//   revokes, so the site stops. A second agent finds the policy through agents.txt, and one on the older
+//   MCP protocol (2025-11-25) gets error -32042; the compromised key revokes itself.
 import { createInterface } from "node:readline/promises";
 import { createHash } from "node:crypto";
 import { decodeJwt, decodeProtectedHeader } from "jose";
@@ -24,6 +25,8 @@ import { Agent, PolicyRefused, type EventRecord, type RefusalBody } from "./agen
 import type { ConfirmRequest, DisplayChoice } from "./auth-server.ts";
 import type { EventOffer, SiteEvent } from "./events.ts";
 import type { Offer } from "./gateway.ts";
+import { EXTENSION_ID } from "./policy.ts";
+import type { Attempt } from "./events.ts";
 
 const flag = (name: string, dflt: string) =>
   process.argv.find((a) => a.startsWith(`--${name}=`))?.split("=")[1] ?? dflt;
@@ -40,7 +43,16 @@ const part = (title: string) => console.log(`\n${c.bold}${c.cyan}── ${title}
 const step = (title: string) => console.log(`\n${c.bold}${++n}. ${title}${c.reset}`);
 const info = (msg: string) => console.log(`   ${msg}`);
 const ok = (msg: string) => console.log(`   ${c.green}✔ ${msg}${c.reset}`);
-const via = (e: PolicyRefused) => (e.via === "http" ? `HTTP ${e.status}` : e.via === "tool-result" ? "tool result, isError" : "JSON-RPC error -32040");
+const via = (e: PolicyRefused) =>
+  e.via === "http"
+    ? `HTTP ${e.status}`
+    : e.via === "tool-result"
+      ? "tool result, isError"
+      : e.via === "input-required"
+        ? "InputRequiredResult, URL-mode elicitation"
+        : e.via === "url-elicitation-required"
+          ? "JSON-RPC error -32042, URLElicitationRequiredError"
+          : "JSON-RPC error -32010";
 const refused = (e: PolicyRefused) =>
   console.log(`   ${c.red}✘ refused (${via(e)}): ${c.bold}${e.body.reason}${c.reset}${c.red} — ${e.body.detail}${c.reset}`);
 let personName = "Alice";
@@ -56,7 +68,7 @@ function tell(ev: SiteEvent, offers: EventOffer[], whyNot: Record<string, string
     console.log(`   ${c.red}✘ automatic acceptance refused (tool result, isError): ${c.bold}${autoRefusal.reason}${c.reset}${c.red} — ${autoRefusal.detail}${c.reset}`);
     info(`so the agent puts the offer to ${personName}, as it would by default`);
   }
-  info(`[agent] tells ${personName} in chat: "${ev.summary}. Your options are on the ${personName === "Alice" ? "Example Air" : "site's"} card." Not automatic:`);
+  info(`[agent] tells ${personName} in chat: "${ev.summary}. Your options are on the ${personName === "Alice" ? "Example Air" : "site's"} page." Not automatic:`);
   offers.forEach((o) => info(`${c.dim}   ${o.display.summary}: ${whyNot[o.offer_id].join("; ").replace(/^offer \S+: /, "")}${c.reset}`));
 }
 
@@ -86,7 +98,7 @@ async function approve(req: ConfirmRequest, from: string): Promise<boolean | str
   approvalsSeen++;
   await new Promise((r) => setTimeout(r, 100)); // let the agent print the refusal first
   const d = req.authorization_details[0].display;
-  person(`push from the ${from} app: "${req.binding_message}"${d.amount !== undefined ? `, ${d.amount} ${d.currency}` : ""}`);
+  person(`${/web$/.test(from) ? `opens ${from.replace(/ web$/, "")}'s approval page (the host showed the URL; signed in there)` : `push from the ${from} app`}: "${req.binding_message}"${d.amount !== undefined ? `, ${d.amount} ${d.currency}` : ""}`);
   info(`${c.dim}   card: ${d.items.map((i) => `${i.label}: ${i.value}`).join(" · ")} · agent ${req.authorization_details[0].agent}${c.reset}`);
   if (holdCard) return holdCard;
   if (d.choices) {
@@ -94,12 +106,12 @@ async function approve(req: ConfirmRequest, from: string): Promise<boolean | str
     d.choices.forEach((ch, i) => info(`${c.dim}     ${i + 1}. ${ch.summary} · ${ch.amount} ${ch.currency} · held until ${ch.hold_until.slice(11, 16)} UTC${c.reset}`));
     if (confirmMode === "prompt") {
       const rl = createInterface({ input: process.stdin, output: process.stdout });
-      const answer = await rl.question(`   ${c.yellow}[${personName}] pick one with your passkey [1-${d.choices.length}, or Enter for none] ${c.reset}`);
+      const answer = await rl.question(`   ${c.yellow}[${personName}] pick one [1-${d.choices.length}, or Enter for none] ${c.reset}`);
       rl.close();
       return d.choices[Number(answer) - 1]?.offer_id ?? false;
     }
     const pick = pickScript.pick(d.choices);
-    person(`${pickScript.text}${pick ? ", with a passkey: one touch" : ""} (--confirm=auto)`);
+    person(`${pickScript.text}${pick ? ": one touch" : ""} (--confirm=auto)`);
     return pick?.offer_id ?? false;
   }
   const yes = script.shift() ?? true;
@@ -119,36 +131,44 @@ async function expectRefusal(fn: () => Promise<unknown>): Promise<PolicyRefused>
 }
 
 function printEvent(rec: EventRecord) {
-  const tag = `${c.cyan}[agent inbox]${c.reset}`;
+  const tag = `${c.cyan}[agent webhook]${c.reset}`;
   if (rec.outcome === "rejected") return info(`${tag} ${c.red}rejected ${rec.event_id}: ${rec.detail}${c.reset}`);
   if (rec.outcome === "duplicate") return info(`${tag} ${rec.event_id} again: duplicate event_id, acknowledged, not acted on`);
   if (rec.outcome === "notified") return info(`${tag} ${rec.type}: passed to ${personName} as text, no action taken: ${JSON.stringify(rec.summary)}`);
   if (rec.outcome === "auto-accepted" || rec.outcome === "accepted-after-asking") {
     const r = rec.result as any;
-    const how = rec.outcome === "auto-accepted" ? "accepted automatically, with Agent-Policy-Offer + Agent-Policy-Accept: auto" : `accepted with Agent-Policy-Offer + ${personName}'s confirmation proof`;
+    const how = rec.outcome === "auto-accepted" ? `accepted automatically (_meta["${EXTENSION_ID}"]: offer + accept: "auto")` : `accepted with the offer and ${personName}'s confirmation proof`;
     return ok(
       `${how}: ` + (rec.offer!.action === "rebook" ? `${r.id} moved ${r.previous_flight} → ${r.flight_id}` : `${r.id} now ${r.cabin}, charged ${r.charged.amount} ${r.charged.currency}`),
     );
   }
-  if (rec.outcome === "declined-by-person") return info(`${tag} ${personName} said no on the card${rec.detail ? ` (${rec.detail})` : ""}: nothing changed`);
+  if (rec.outcome === "declined-by-person") return info(`${tag} ${personName} said no${rec.detail ? ` (${rec.detail})` : ""}: nothing changed`);
+  if (rec.outcome === "terminated") return info(`${tag} ${rec.type} subscription ended by the site (signed terminated: ${rec.detail})`);
   if (rec.outcome === "refused") return info(`${tag} ${c.red}offer refused: ${rec.refusal!.reason} — ${rec.refusal!.detail}${c.reset}`);
   info(`${tag} ${rec.type}: ${rec.outcome}`);
 }
 
 async function main() {
+  let acmeUrl = "";
   const stack = await startStack({
     consent,
     approve,
     // SPEC §5.5 (v8): the AS takes a card the agent cancelled off the person's phone.
     withdraw: (req, from) => person(`the card "${req.binding_message}" disappears from the ${from} app: cancelled by the agent, nothing to do`),
     retryBaseMs: 200,
-    onDeliveryAttempt: (ev, attempt, status, next) =>
-      site(`POST agent inbox ${ev.event_id} (${ev.type}), attempt ${attempt} → ${status}${next ? `; retry in ${next} ms` : ""}`),
+    onDeliveryAttempt: (a: Attempt, next?: number) =>
+      site(
+        `POST agent webhook ${a.kind === "event" ? `${a.event!.event_id} (${a.event!.type})` : a.kind === "verification" ? "endpoint challenge (verification)" : a.kind}, attempt ${a.attempt} → ${a.status}${next ? `; retry in ${next} ms` : ""}`,
+      ),
+    onGrantChanged: (e, issuer) => site(`grant-change event from ${issuer === acmeUrl ? "Acme ID" : issuer}: grant ${e.grant_id} ${e.change}; kept answers about it are no longer fresh`),
   });
+  acmeUrl = stack.authUrl;
   const key = await generateAgentKey();
   stack.publishKey(key.publicJwk);
   const agent = new Agent(stack.operatorUrl, key);
   agent.inboxes = stack.inboxes;
+  // SEP-1036: the host opens the URL the site asks for, in Alice's browser, where she is signed in.
+  agent.onUrl = (url) => stack.openApproval(url, agent.person!);
   agent.onEvent = printEvent;
   agent.onAsk = tell;
   console.log(`${c.dim}Example Air (and its loyalty sign-in): ${stack.siteUrl}   Acme ID: ${stack.authUrl}   agent operator: ${stack.operatorUrl} (served at ${stack.operatorLocalUrl})${c.reset}`);
@@ -192,8 +212,11 @@ async function main() {
     ok(`same policy (${found.policy.spec}); agents.txt and agent-policy.json agree on every action (${rec.conflicts.length} conflicts). agents.txt can say that requests are signed, but has no delegation, confirmation, spending limits or events: those come from agent-policy.json, which wins`);
     await txtAgent.close();
 
-    step("Connect to MCP (one Web Bot Auth signature on every request)");
+    step("Connect to MCP (2026-07-28; one Web Bot Auth signature on every request), declaring the Agent Policy extension");
     await agent.connect();
+    const ext = (agent.mcp.getServerCapabilities() as any)?.extensions ?? {};
+    info(`era ${agent.era}; server/discover lists extensions: ${Object.keys(ext).join(", ")}`);
+    info(`${EXTENSION_ID}: ${JSON.stringify(ext[EXTENSION_ID])}; the client declared it too, and URL-mode elicitation`);
     const tools = (await agent.listTools()).map((t) => t.name);
     info(`tools/list: ${tools.join(", ")}`);
     const templates = (await agent.mcp.listResourceTemplates()).resourceTemplates.map((t) => t.uriTemplate);
@@ -216,8 +239,8 @@ async function main() {
     step("An unsigned client calls tools/list");
     const unsigned = await fetch(policy.connect.mcp, {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/list" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "curl", version: "1" } } } }),
     });
     const ub = (await unsigned.json()) as any;
     console.log(`   ${c.red}✘ refused (HTTP ${unsigned.status}): ${c.bold}${ub.agent_policy_refusal.reason}${c.reset}${c.red} — ${ub.agent_policy_refusal.detail}${c.reset}`);
@@ -250,8 +273,9 @@ async function main() {
     info(`membership=${JSON.stringify(claims.membership)}`);
     const d = (claims.authorization_details as any[])[0];
     info(`actions=${JSON.stringify(d.actions)}  limits=${JSON.stringify(d.limits)}`);
-    info(`private inbox for this grant (made by the agent at consent time): ${agent.inbox!.replace(/[^/]{12}$/, "…")}`);
-    for (const [t, e] of Object.entries(d.events as Record<string, any>)) info(`  events.${t}: inbox ✓${e.auto_accept ? `  auto_accept=${JSON.stringify(e.auto_accept)}` : ""}`);
+    for (const [t, e] of Object.entries(d.events as Record<string, any>)) info(`  events.${t}${e.auto_accept ? `: auto_accept=${JSON.stringify(e.auto_accept)}` : ""}`);
+    info(`then events/subscribe (MCP Events, webhook delivery), one per event type, to this grant's own receiver ${agent.inbox!.replace(/^https:\/\/[0-9a-f]{8}/, "https://…")} with a secret the agent chose:`);
+    info(`  ${[...agent.subscriptions].map(([id, t]) => `${t} → ${id.slice(0, 10)}…`).join(", ")} (the site checked the type against her grant first)`);
     ok((claims.cnf as any)?.jkt === key.jkt ? "cnf.jkt == the agent's signing key thumbprint" : "unexpected cnf");
 
     step("Someone on the path copies a signed request that carries the token, and sends it again");
@@ -275,32 +299,37 @@ async function main() {
     const e2 = await expectRefusal(() => agent.call("book_flight", { flight_id: "EA200" }));
     info(`limit: ${JSON.stringify(e2.body.limit)}; Alice was not asked`);
 
-    step("book_flight EA100 ($420): needs Alice to confirm; Example Air is her AS, so it pushes to its own app");
+    step("book_flight EA100 ($420): needs Alice to confirm. Example Air asks her through MCP: a URL-mode elicitation to its own approval page");
     const e3 = await expectRefusal(() => agent.call("book_flight", { flight_id: "EA100" }));
-    info(`confirmation: id=${e3.body.confirmation!.id} status_url=${e3.body.confirmation!.status_url}`);
-    info(`              link fallback (needs sign-in): ${e3.body.confirmation!.url}`);
-    let s1 = await agent.waitForConfirmation(e3.body.confirmation!.status_url);
-    info(`polled status_url: ${s1.status}`);
-    if (s1.status !== "approved") {
-      info("the agent calls again");
-      await expectRefusal(() => agent.call("book_flight", { flight_id: "EA100" }));
+    let conf = e3.body.confirmation!;
+    info(`confirmation ${conf.id}: the host opens ${conf.url} (needs her signed in there; nothing on it comes from the agent)`);
+    info(`the proof came with the ask, as the MRTR requestState; it works only once she approves, once`);
+    await agent.waitForPerson(conf);
+    info("she is back from the page; the agent retries with the requestState and her answer (accept)");
+    let booking: any;
+    try {
+      booking = await agent.awaitConfirmation("book_flight", { flight_id: "EA100" }, conf);
+    } catch (e) {
+      if (!(e instanceof PolicyRefused) || e.body.reason !== "confirmation_denied") throw e;
+      refused(e);
       step("book_flight EA100 again: the call after a denial starts a new confirmation");
       const e4 = await expectRefusal(() => agent.call("book_flight", { flight_id: "EA100" }));
-      s1 = await agent.waitForConfirmation(e4.body.confirmation!.status_url);
-      info(`polled status_url: ${s1.status}`);
+      conf = e4.body.confirmation!;
+      await agent.waitForPerson(conf);
     }
-    if (s1.status !== "approved") throw new Error(`Alice did not approve (${s1.status}); run with --confirm=auto to see the rest`);
-    const proof = decodeJwt(s1.proof!);
-    info(`proof (typ ${decodeProtectedHeader(s1.proof!).typ}): sub=${proof.sub} action=${proof.action} args_sha256=${String(proof.args_sha256).slice(0, 12)}… jti=${String(proof.jti).slice(0, 8)}… exp in ${proof.exp! - proof.iat!} s`);
+    const proof = decodeJwt(conf.proof!);
+    info(`proof (typ ${decodeProtectedHeader(conf.proof!).typ}): sub=${proof.sub} action=${proof.action} args_sha256=${String(proof.args_sha256).slice(0, 12)}… cnf.jkt=${String((proof.cnf as any).jkt).slice(0, 8)}… exp in ${proof.exp! - proof.iat!} s`);
 
-    step("The agent sends that proof with different arguments: EA200");
-    agent.confirmation = s1.proof;
-    await expectRefusal(() => agent.call("book_flight", { flight_id: "EA200" }));
-    info("checked before the limit, Alice not asked again, and the proof is still good");
+    if (!booking) {
+      step("The agent sends that proof with different arguments: EA200");
+      agent.confirmation = conf.proof;
+      await expectRefusal(() => agent.call("book_flight", { flight_id: "EA200" }));
+      info("checked before the limit, Alice not asked again, and the proof is still good");
 
-    step("Retry with the proof and the exact arguments Alice approved");
-    agent.confirmation = s1.proof;
-    const booking = await agent.call("book_flight", { flight_id: "EA100" });
+      step("Retry with the proof and the exact arguments Alice approved");
+      booking = await agent.awaitConfirmation("book_flight", { flight_id: "EA100" }, conf);
+    }
+    if (!booking) throw new Error("Alice did not approve; run with --confirm=auto to see the rest");
     ok(`booked ${booking.id}: ${booking.flight_id} seat ${booking.seat}, $${booking.amount}, booked_by ${booking.booked_by}`);
     info(`perks: ${booking.perks.map((p: any) => p.type).join(", ")}`);
 
@@ -317,7 +346,7 @@ async function main() {
     agent.onRefresh = undefined;
     info(`checked_against=${e5.body.checked_against} token_out_of_date=${e5.body.token_out_of_date}`);
     for (const why of refreshNotes) info(`[agent] ${why}; its actions are now ${JSON.stringify(agent.details!.actions)}`);
-    info("Example Air is her AS, so it reads her grant as it is now (agent_policy_grant_max_age 0); at Acme ID a site may rely on an answer for up to 60 s");
+    info("Example Air is her AS, so it reads her grant as it is now (agent_policy_grant_max_age 0). An answer only ever narrows the token: had she allowed more, the agent's refreshed token would carry it");
 
     part("Example Air reaches Alice's agent first (events and offers)");
 
@@ -327,9 +356,9 @@ async function main() {
       flight: "EA100",
     });
     await agent.idle();
-    ok(`checked the grant, sent to this grant's inbox; the agent verified the signature with the key from ${stack.siteUrl} (the origin of its grant), and acted on nothing: event text is data`);
+    ok(`checked the grant, sent on this grant's gate-change subscription; the agent checked the webhook signature (HMAC, with its own secret) and that the event names ${stack.siteUrl}, and acted on nothing: event text is data`);
 
-    step("Operations cancels EA100. The offers go to Alice: neither meets her rule. She picks on Example Air's card. The inbox is flaky: one 503, then a lost ack");
+    step("Operations cancels EA100. The offers go to Alice: neither meets her rule. She picks on Example Air's page. The receiver is flaky: one 503, then a lost ack");
     stack.operator.failNext(1);
     stack.operator.dropNextAck();
     pickScript = { pick: (offers) => offers.find((o) => /EA104/.test(o.summary)), text: "picks EA104, the same day" };
@@ -337,7 +366,7 @@ async function main() {
     await agent.idle();
     info(`delivered after ${r1.sent[0].attempts.length} attempts; the agent acted once`);
     const first = agent.events.find((e) => e.outcome === "accepted-after-asking")!;
-    info(`one touch: the agent sent the first offer, the card listed both, and the status named her pick (${first.offer!.offer_id}); the proof's offer_id is the same`);
+    info(`one touch: the agent sent the first offer, the page listed both, and the retry was answered offer_chosen (${first.offer!.offer_id}) with a proof bound to her pick`);
     siteRecord(stack.site.gateway.offers.get(first.offer!.offer_id));
 
     step("The agent tries the used offer again, and the other offer with changed arguments");
@@ -355,7 +384,7 @@ async function main() {
     siteRecord([...stack.site.gateway.offers.values()].find((o) => o.accepted?.how === "auto"));
 
     step("A ground stop at JFK delays EA106 by 4 hours. The only offer flies to Newark: outside her rule, so it goes to her");
-    pickScript = { pick: () => undefined, text: "says no on the card: she needs JFK, and will wait" };
+    pickScript = { pick: () => undefined, text: "says no on the page: she needs JFK, and will wait" };
     await stack.site.disrupt(booking.id, { summary: "EA106 delayed 4 hours: ground stop at JFK", to: ["EA120"] });
     await agent.idle();
     let now = await agent.readResource(`bookings://${booking.id}`);
@@ -429,16 +458,15 @@ async function main() {
     step("Carol signs in with Acme ID (her own account provider) and grants her agent a token");
     const carolKey = await generateAgentKey();
     stack.publishKey(carolKey.publicJwk);
-    const carol = new Agent(stack.operatorUrl, carolKey);
+    const carol = new Agent(stack.operatorUrl, carolKey, { urlElicitation: false }); // a voice agent: no screen to open a page on
     await carol.discover(stack.siteUrl);
     await carol.connect();
     await carol.requestToken("user:carol", { actions: ["book_flight", "change_seat", "request_upgrade"], limits: { book_flight: { amount: 500, currency: "USD", per: "day" } } }, stack.authUrl);
     info(`iss=${decodeJwt(carol.token!).iss} (Acme ID), no membership claim`);
     const c1 = await expectRefusal(() => carol.call("book_flight", { flight_id: "EA210" }));
-    const cs = await carol.waitForConfirmation(c1.body.confirmation!.status_url);
-    carol.confirmation = cs.proof;
-    const cb = await carol.call("book_flight", { flight_id: "EA210" });
-    ok(`booked ${cb.id}: ${cb.flight_id}, perks: ${JSON.stringify(cb.perks)} (Example Air pushed the card through Acme ID with CIBA)`);
+    info(`her agent declared no URL elicitation (no screen), so Example Air pushed a card through Acme ID (CIBA): pushed_to ${c1.body.confirmation!.pushed_to}; the proof came in the refusal`);
+    const cb = await carol.awaitConfirmation("book_flight", { flight_id: "EA210" }, c1.body.confirmation!);
+    ok(`booked ${cb.id}: ${cb.flight_id}, perks: ${JSON.stringify(cb.perks)}`);
 
     step("Carol's agent asks to move her to seat 3C. Before she answers, she says in chat: \"leave my seat\". The agent cancels, and the card leaves her phone");
     let lateTap!: (yes: boolean) => void;
@@ -446,13 +474,20 @@ async function main() {
     const c2 = await expectRefusal(() => carol.call("change_seat", { booking_id: cb.id, seat: "3C" }));
     await new Promise((r) => setTimeout(r, 150)); // the card reaches her phone
     person(`in chat: "leave my seat, never mind"`);
-    const cancelled = await carol.cancelConfirmation(c2.body.confirmation!.status_url);
-    ok(`DELETE status_url → ${cancelled.body.status}, withdrawn=${cancelled.body.withdrawn} (Example Air called Acme ID's agent_policy_backchannel_cancel_endpoint)`);
+    const cancelled = await carol.cancelConfirmation("change_seat", { booking_id: cb.id, seat: "3C" }, c2.body.confirmation!);
+    const cc = cancelled.confirmation as any;
+    ok(`retry with the proof and _meta cancel: true → ${cancelled.reason}, status ${cc.status}, withdrawn=${cc.withdrawn} (Example Air called Acme ID's agent_policy_backchannel_cancel_endpoint)`);
     lateTap(true); // a tap on a stale screen, had the card stayed
     holdCard = undefined;
     await new Promise((r) => setTimeout(r, 30));
-    const after = await carol.waitForConfirmation(c2.body.confirmation!.status_url);
-    info(`a late "approve" on a stale screen does nothing: status is still ${after.status}, no proof; her seat is ${(await carol.readResource(`bookings://${cb.id}`)).seat}`);
+    info(`a late "approve" on a stale screen does nothing: the confirmation is still ${stack.site.gateway.confirmationState(c2.body.confirmation!.id)}; her seat is ${(await carol.readResource(`bookings://${cb.id}`)).seat}`);
+
+    step("Carol lowers her booking limit at Acme ID to $300. Acme ID tells Example Air at once (its MCP Events grant-change feed)");
+    person(`at Acme ID: "my agent may spend at most $300 a day at Example Air"`);
+    stack.authControls.acme.setPermissions(carol.grantId!, { limits: { book_flight: { amount: 300, currency: "USD", per: "day" } } });
+    await stack.acmeAuth.settled();
+    const c3 = await expectRefusal(() => carol.call("book_flight", { flight_id: "EA210" }));
+    info(`checked_against=${c3.body.checked_against}: without the feed, a kept answer from Acme ID could decide for up to 60 s; with it, Example Air keeps answers up to 15 minutes and drops them when told`);
 
     step("Carol's agent asks for an upgrade");
     await expectRefusal(() => carol.call("request_upgrade", { booking_id: cb.id }));
@@ -473,10 +508,10 @@ async function main() {
     part("Revocation");
     personName = "Alice";
 
-    step("Alice disconnects Example Air in her agent: it revokes the grant at the site, and closes the grant's inbox");
+    step("Alice disconnects Example Air in her agent: it ends its event subscriptions, revokes the grant at the site, and closes the grant's receiver");
     const inbox = agent.inbox!;
     const rv = await agent.disconnect();
-    ok(`revoked grant ${rv.revoked.grant_id} at Example Air, forwarded to ${rv.forwarded_to} (RFC 7009); inbox closed`);
+    ok(`events/unsubscribe ×3; revoked grant ${rv.revoked.grant_id} at Example Air, forwarded to ${rv.forwarded_to} (RFC 7009); receiver closed`);
     await expectRefusal(() => agent.call("change_seat", { booking_id: booking.id, seat: "3A" }));
     const reads = await agent.call("search_flights", { from: "SFO", to: "JFK" });
     ok(`search_flights with the revoked token still works (${reads.length} flights): reads an anonymous agent could make are not refused`);
@@ -486,13 +521,26 @@ async function main() {
       console.log(`   ${c.red}✘ a new token from the same grant: ${(e as Error).message.trim()}${c.reset}`);
     }
 
-    step("A later gate change: the site checks the grant before delivering, and stops");
+    step("A later gate change: the site has no subscription for the grant, and sends nothing");
     const g1 = await stack.site.publish("user:alice", "flight.gate_change", { summary: "EA106 gate C3" });
-    info(`sent ${g1.sent.length}, skipped: ${g1.skipped.map((s) => s.why).join(", ")}`);
-    const g2 = await stack.site.publish("user:alice", "flight.gate_change", { summary: "EA106 gate C3", skipGrantCheck: true });
-    info(`a site that skipped that check reaches ${inbox.replace(/[^/]{12}$/, "…")}: ${g2.sent[0].attempts.map((a) => a.status).join(", ")} → ${g2.sent[0].gone ? "Gone, stops (no retries)" : "?"}`);
-    const g3 = await stack.site.publish("user:alice", "flight.gate_change", { summary: "EA106 gate C4", skipGrantCheck: true });
-    info(`and never sends there again: skipped (${g3.skipped.map((s) => s.why).join(", ")})`);
+    info(`sent ${g1.sent.length}, skipped: ${g1.skipped.map((s) => s.why).join(", ")}; her closed receiver ${inbox.replace(/^https:\/\/[0-9a-f]{8}/, "https://…")} would answer 410 Gone, which ends a subscription`);
+
+    step("Carol revokes her grant at Acme ID while her agent is subscribed: the site ends the subscription with a signed `terminated`");
+    personName = "Carol";
+    const carolEvents = new Agent(stack.operatorUrl, carolKey);
+    carolEvents.inboxes = stack.inboxes;
+    carolEvents.onEvent = printEvent;
+    await carolEvents.discover(stack.siteUrl);
+    await carolEvents.connect();
+    const ct = await carolEvents.requestToken("user:carol", { actions: ["book_flight"], events: { "flight.gate_change": {} } }, stack.authUrl);
+    info(`subscribed: ${[...carolEvents.subscriptions.values()].join(", ")}`);
+    await fetch(`${stack.authUrl}/oauth/revoke`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ token: ct }) });
+    await stack.acmeAuth.settled();
+    const g4 = await stack.site.publish("user:carol", "flight.gate_change", { summary: "EA210 gate A2" });
+    await carolEvents.idle();
+    info(`sent ${g4.sent.length}, skipped: ${g4.skipped.map((s) => s.why).join(", ")}`);
+    await carolEvents.close();
+    personName = "Alice";
 
     step("Drop the token: the key still acts anonymously");
     agent.token = undefined;
@@ -505,7 +553,24 @@ async function main() {
     const kr = await agent.revokeKeyAtSite();
     ok(`POST ${policy.revoke.endpoint} {"key": "${key.jkt.slice(0, 8)}…"}, signed by that key, no token → ${kr.status}`);
     await expectRefusal(() => agent.call("search_flights", { from: "SFO", to: "JFK" }));
-    info("refused at once, without waiting for the cache to expire; only a key can revoke itself"); 
+    info("refused at once, without waiting for the cache to expire; only a key can revoke itself");
+
+    part("An agent on the older MCP protocol (2025-11-25)");
+    step("It connects with initialize, and asks to book: the site answers error -32042 with its approval page");
+    const oldKey = await generateAgentKey();
+    stack.publishKey(oldKey.publicJwk);
+    const old = new Agent(stack.operatorUrl, oldKey, { era: "legacy" });
+    old.onUrl = (url) => stack.openApproval(url, old.person!);
+    await old.discover(stack.siteUrl);
+    await old.connect();
+    info(`era ${old.era}; the extension is in the initialize result's capabilities too`);
+    await old.requestToken("user:dana", { actions: ["book_flight"], limits: { book_flight: { amount: 500, currency: "USD", per: "day" } } }, stack.authUrl);
+    personName = "Dana";
+    const o1 = await expectRefusal(() => old.call("book_flight", { flight_id: "EA210" }));
+    info(`our details ride in the elicitation's _meta; the proof goes back in params._meta["${EXTENSION_ID}"].confirmation`);
+    const ob = await old.awaitConfirmation("book_flight", { flight_id: "EA210" }, o1.body.confirmation!);
+    ok(`booked ${ob.id}: ${ob.flight_id}`);
+    await old.close();
   } catch (e) {
     if (e instanceof PolicyRefused) refused(e);
     else console.log(`   ${c.red}✘ ${(e as Error).message}${c.reset}`);

@@ -24,7 +24,15 @@
 //                            Asked by grant_id, not by token. Only for grants whose resource is on the
 //                            client's origin.
 //                            Its RFC 8414 metadata says how long a site may rely on an answer
-//                            (`agent_policy_grant_max_age`, SPEC §7: at most 60 s; 0 for the site's own AS).
+//                            (`agent_policy_grant_max_age`, SPEC §7: at most 60 s; 0 for the site's own AS),
+//                            and (v9) every answer carries its own `max_age`.
+// - POST /oauth/token grant_type=client_credentials : (v9) a short token for the AS's own MCP endpoint.
+// - /agent-policy/mcp      : SPEC §7.3 (v9), with `grantEvents`: an MCP server whose only feature is the
+//                            Events extension (SEP-3415), with one event type, `agent_policy.grant_changed`.
+//                            A site subscribes by webhook and hears at once when a person changes or
+//                            revokes a grant for its resource, so it need not ask grant status on every
+//                            write; while its subscription is live it may rely on an answer for
+//                            `agent_policy_grant_events_max_age` (here 900 s) instead of 60.
 // - POST /bc-authorize, POST /bc-authorize/:id : a CIBA-shaped back channel (SPEC §5.5). `approve` stands in
 //                            for the person's app drawing the card and the passkey tap. A card with
 //                            `choices` (an event's offers, SPEC §11.4) is answered with the chosen offer_id.
@@ -35,16 +43,24 @@
 import express from "express";
 import { randomUUID, createHash } from "node:crypto";
 import { SignJWT, calculateJwkThumbprint, createLocalJWKSet, decodeJwt, decodeProtectedHeader, exportJWK, generateKeyPair, importJWK, jwtVerify, type JWK } from "jose";
+import * as z from "zod/v4";
+import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import { EventsExtension, type WebhookSender } from "@modelcontextprotocol/server/ext/events";
+import { toNodeHandler } from "@modelcontextprotocol/node";
 import type { AutoAcceptConditions } from "./policy.ts";
 import { tokenClock } from "./clock.ts";
 
+/** SPEC §7.3 (v9): the one event type of an AS's grant-change feed. */
+export const GRANT_CHANGED_EVENT = "agent_policy.grant_changed";
+/** SPEC §7.3 (v9): how long a site with a live grant-change subscription may rely on an answer (≤ 900 s). */
+export const GRANT_EVENTS_MAX_AGE_S = 900;
+
 /**
- * SPEC §3.3, §11.1, §11.4: one event type the person wants. `inbox` is the private URL the agent made for
- * this grant at consent time; `auto_accept` names the actions the agent may accept without asking, each
- * with the conditions the person set.
+ * SPEC §3.3, §11.4: one event type the person wants. `auto_accept` names the actions the agent may accept
+ * without asking, each with the conditions the person set. v9: no `inbox`: where events go is the agent's
+ * Events-extension webhook subscription, made after consent (SPEC §11.1).
  */
 export interface EventSubscription {
-  inbox: string;
   auto_accept?: Record<string, AutoAcceptConditions>;
 }
 
@@ -123,12 +139,17 @@ export interface AuthServerOptions {
   grantMaxAgeS?: number;
   /** SPEC §5.5 (v8): stand-in for the person's app removing a card the site withdrew. */
   withdraw?: (req: ConfirmRequest, from: string) => void;
+  /**
+   * SPEC §7.3 (v9): serve the grant-change feed. `trustedOrigins`: webhook origins allowed over plain http
+   * (local development, SPEC §9). `fetch`: how webhooks are sent. `onDelivery`: told of each POST (demo).
+   */
+  grantEvents?: { trustedOrigins?: string[]; fetch?: typeof fetch; onDelivery?: (body: unknown, status: number | string) => void };
 }
 
 /** Test and demo hooks: what the person can change at their AS without a new consent (SPEC §7, §11.1). */
 export interface AuthServerControls {
-  /** The person changes which event types this grant receives (the grant's inbox stays the same). */
-  setEvents(grantId: string, events: Record<string, Omit<EventSubscription, "inbox">>): void;
+  /** The person changes which event types this grant receives, and their auto_accept rules. */
+  setEvents(grantId: string, events: Record<string, EventSubscription>): void;
   /** SPEC §7 (v8): the person changes what the agent may do, or their limits, at their AS. */
   setPermissions(grantId: string, change: { actions?: string[]; limits?: AgentPolicyDetails["limits"] }): void;
   /** Test hook: grant status answers 503 (the AS is down). */
@@ -238,11 +259,13 @@ export async function createAuthServer(opts: AuthServerOptions) {
       introspection_endpoint: `${opts.issuer}/oauth/introspect`,
       agent_policy_grant_status_endpoint: `${opts.issuer}/oauth/grant-status`, // SPEC §7
       agent_policy_grant_max_age: grantMaxAgeS, // SPEC §7 (v8)
+      // SPEC §7.3 (v9): the grant-change feed, an MCP server with the Events extension.
+      ...(opts.grantEvents ? { agent_policy_grant_events_endpoint: `${opts.issuer}/agent-policy/mcp`, agent_policy_grant_events_max_age: GRANT_EVENTS_MAX_AGE_S } : {}),
       backchannel_authentication_endpoint: `${opts.issuer}/bc-authorize`,
       ...(cancelSupported ? { agent_policy_backchannel_cancel_endpoint: `${opts.issuer}/bc-cancel` } : {}), // SPEC §5.5 (v8)
       jwks_uri: `${opts.issuer}/jwks.json`,
       authorization_details_types_supported: ["agent-policy", "agent-policy-confirmation"],
-      grant_types_supported: ["refresh_token", "urn:openid:params:grant-type:ciba"],
+      grant_types_supported: ["refresh_token", "urn:openid:params:grant-type:ciba", ...(opts.grantEvents ? ["client_credentials"] : [])],
       dpop_signing_alg_values_supported: ["EdDSA"],
       token_endpoint_auth_methods_supported: ["private_key_jwt", "none"],
       client_id_metadata_document_supported: true,
@@ -282,6 +305,21 @@ export async function createAuthServer(opts: AuthServerOptions) {
   // exchange) with a consent screen that shows the requested authorization_details.
   app.post("/oauth/token", async (req, res) => {
     const { user, resource, authorization_details, agent, offline_access, grant_type, refresh_token } = req.body ?? {};
+    if (grant_type === "client_credentials" && opts.grantEvents) {
+      // SPEC §7.3 (v9): a site, as a registered client, gets a short token for this AS's grant-change feed.
+      const client = await authenticateClient(req.body);
+      if (!client) return void invalidClient(res);
+      const access_token = await new SignJWT({ scope: "agent_policy.grant_events" })
+        .setProtectedHeader({ alg: "EdDSA", kid: publicJwk.kid, typ: "at+jwt" })
+        .setIssuer(opts.issuer)
+        .setSubject(client)
+        .setAudience(`${opts.issuer}/agent-policy/mcp`)
+        .setIssuedAt()
+        .setExpirationTime("10m")
+        .setJti(randomUUID())
+        .sign(privateKey);
+      return void res.json({ access_token, token_type: "Bearer", expires_in: 600 });
+    }
     if (grant_type === "refresh_token") {
       // SPEC §3.4: the refresh token is bound to the agent key, so a stolen one is useless without it.
       const presented = String(refresh_token ?? "");
@@ -315,20 +353,6 @@ export async function createAuthServer(opts: AuthServerOptions) {
       res.status(400).json({ error: "invalid_authorization_details", error_description: "events need offline_access (a key-bound refresh token)" });
       return;
     }
-    // SPEC §11.1: the agent sends one private inbox URL per grant; the AS keeps it in authorization_details.
-    for (const d of details) {
-      const inboxes = new Set(Object.values(d.events ?? {}).map((e) => e?.inbox));
-      if (inboxes.size > 1) {
-        res.status(400).json({ error: "invalid_authorization_details", error_description: "one inbox URL per grant, the same for every event type" });
-        return;
-      }
-      for (const [type, sub] of Object.entries(d.events ?? {})) {
-        if (!/^https:\/\//.test(String(sub?.inbox))) {
-          res.status(400).json({ error: "invalid_authorization_details", error_description: `events.${type} needs an https inbox` });
-          return;
-        }
-      }
-    }
     if (!opts.consent) {
       res.status(403).json({ error: "access_denied", error_description: "the person did not consent" });
       return;
@@ -347,6 +371,7 @@ export async function createAuthServer(opts: AuthServerOptions) {
     const byRefresh = [...grants.values()].find((x) => (x.refreshToken && x.refreshToken === t) || (x.previousRefreshToken && x.previousRefreshToken === t));
     if (byRefresh) {
       byRefresh.revoked = true;
+      void grantChanged(byRefresh, "revoked");
       res.status(200).end();
       return;
     }
@@ -354,7 +379,10 @@ export async function createAuthServer(opts: AuthServerOptions) {
       const claims = decodeJwt(String(req.body?.token ?? ""));
       if (claims.jti) revokedTokens.add(claims.jti);
       const g = grants.get(String(claims.grant_id));
-      if (g) g.revoked = true;
+      if (g && !g.revoked) {
+        g.revoked = true;
+        void grantChanged(g, "revoked");
+      }
     } catch {
       // RFC 7009 §2.2: invalid tokens do not cause an error response
     }
@@ -394,7 +422,8 @@ export async function createAuthServer(opts: AuthServerOptions) {
       res.json({ active: false });
       return;
     }
-    res.json({ active: true, grant_id: g.id, sub: g.sub, act: { sub: g.agent }, cnf: { jkt: g.jkt }, resource: g.resource, authorization_details: g.details });
+    // v9: the answer says how long it may be relied on, so a site need not refetch metadata to learn it.
+    res.json({ active: true, grant_id: g.id, sub: g.sub, act: { sub: g.agent }, cnf: { jkt: g.jkt }, resource: g.resource, authorization_details: g.details, max_age: grantMaxAgeS });
   });
 
   // CIBA-shaped back channel (OpenID CIBA §7.1, heavily simplified: no client registration or
@@ -457,16 +486,69 @@ export async function createAuthServer(opts: AuthServerOptions) {
     res.json({ status: entry.status });
   });
 
+  // SPEC §7.3 (v9): the grant-change feed. One event type; each site gets only the grants whose resource is
+  // on its origin (the subscription's principal is the site's client_id).
+  const feed = opts.grantEvents;
+  const sender: WebhookSender = async (r) => {
+    try {
+      const res = await (feed?.fetch ?? fetch)(r.url, { method: "POST", headers: r.headers, body: r.body, signal: r.signal });
+      const body = await res.text();
+      feed?.onDelivery?.(JSON.parse(r.body), res.status);
+      return { status: res.status, body };
+    } catch {
+      feed?.onDelivery?.(JSON.parse(r.body), "network error");
+      return { error: "connection_refused" };
+    }
+  };
+  const grantEvents = feed
+    ? new EventsExtension({
+        webhookTtlMs: 60 * 60_000,
+        webhookSender: sender,
+        webhookRetryDelaysMs: [50, 200, 800],
+        trustedOrigins: feed.trustedOrigins ?? [],
+        getPrincipal: (ctx) => (ctx.http?.authInfo?.extra?.client as string | undefined) ?? null,
+        onerror: () => {},
+      })
+    : undefined;
+  const changed = grantEvents?.registerEvent(GRANT_CHANGED_EVENT, {
+    emitOnly: true,
+    replay: false,
+    delivery: { poll: false, push: false },
+    description: "A person changed or revoked a grant for a resource on your origin (SPEC §7.3)",
+    payloadSchema: z.object({ grant_id: z.string(), resource: z.string(), change: z.enum(["permissions", "revoked"]), changed_at: z.string() }),
+    match: (ctx, ev) => !!ctx.principal && sameOrigin(ev.data.resource, ctx.principal),
+  });
+  const emitting = new Set<Promise<unknown>>();
+  function grantChanged(g: Grant, change: "permissions" | "revoked") {
+    const p = (async () => changed?.emit({ eventId: `gc_${randomUUID().slice(0, 8)}`, data: { grant_id: g.id, resource: g.resource, change, changed_at: new Date(tokenClock.now()).toISOString() } }))().catch(() => {});
+    emitting.add(p);
+    void p.finally(() => emitting.delete(p));
+    return p;
+  }
+  if (grantEvents) {
+    const mcp = toNodeHandler(createMcpHandler(() => new McpServer({ name: `${opts.name} grant events`, version: "0.10.0" }, { extensions: [grantEvents] }), { legacy: "reject" }));
+    app.all("/agent-policy/mcp", async (req, res) => {
+      try {
+        const token = (req.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+        const { payload } = await jwtVerify(token, publicKey, { issuer: opts.issuer, audience: `${opts.issuer}/agent-policy/mcp` });
+        (req as any).auth = { token, clientId: String(payload.sub), scopes: ["agent_policy.grant_events"], extra: { client: String(payload.sub) } };
+      } catch {
+        return void res.status(401).set("WWW-Authenticate", 'Bearer error="invalid_token"').json({ error: "invalid_token" });
+      }
+      await mcp(req, res, req.body);
+    });
+  }
+
   const controls: AuthServerControls = {
     setEvents(grantId, events) {
       const g = grants.get(grantId)!;
-      const inbox = Object.values(g.details[0].events ?? {})[0]?.inbox;
-      if (!inbox) throw new Error("this grant has no inbox");
-      g.details = g.details.map((d) => (d.type === "agent-policy" ? { ...d, events: Object.fromEntries(Object.entries(events).map(([t, e]) => [t, { inbox, ...e }])) } : d));
+      g.details = g.details.map((d) => (d.type === "agent-policy" ? { ...d, events } : d));
+      void grantChanged(g, "permissions");
     },
     setPermissions(grantId, change) {
       const g = grants.get(grantId)!;
       g.details = g.details.map((d) => (d.type === "agent-policy" ? { ...d, ...(change.actions ? { actions: change.actions } : {}), ...(change.limits ? { limits: change.limits } : {}) } : d));
+      void grantChanged(g, "permissions");
     },
     setGrantStatusDown(down) {
       grantStatusDown = down;
@@ -475,5 +557,8 @@ export async function createAuthServer(opts: AuthServerOptions) {
       cancelSupported = supported;
     },
   };
-  return Object.assign(app, { controls });
+  return Object.assign(app, { controls, settled: async () => {
+    await Promise.all(emitting);
+    await grantEvents?.settled();
+  } });
 }

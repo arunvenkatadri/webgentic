@@ -1,6 +1,14 @@
 // The /.well-known/agent-policy.json document (SPEC.md §1).
 // The shape is copied from the spec as written; only the origin changes so the demo can run on localhost.
 
+/** SPEC §0 (v9): the MCP extension identifier (a placeholder until the extension has a home). */
+export const EXTENSION_ID = "io.github.arunvenkatadri/agent-policy";
+/** SPEC §0: the `revision` both sides advertise in their extension settings (SEP-3392). */
+export const EXTENSION_REVISION = "0.10";
+export const SPEC_VERSION = "agent-policy/0.10";
+/** SPEC §0: the MCP Events extension (SEP-3415), which §11 delivers through. */
+export const EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
+
 export type Effect = "read" | "write" | "spend";
 export type PrincipalRule = "none" | "optional" | "required";
 export type Confirm = "none" | "principal";
@@ -34,10 +42,13 @@ export interface Rule {
 }
 
 export interface AgentPolicy {
-  spec: "agent-policy/0.9";
+  spec: typeof SPEC_VERSION;
   site: { name: string; origin: string };
-  /** `agents_txt`: the site's agents.txt, if it has one (SPEC §12). */
-  connect: { mcp: string; protected_resource_metadata: string; agents_txt?: string };
+  /**
+   * `extension`: the MCP extension the site's MCP server advertises (SPEC §0); `agents_txt`: the site's
+   * agents.txt, if it has one (SPEC §12).
+   */
+  connect: { mcp: string; protected_resource_metadata: string; extension: string; agents_txt?: string };
   identity: {
     agent: { accept: string[] };
     principal: { accept: string[]; binding: "agent-key" };
@@ -58,7 +69,6 @@ export interface AgentPolicy {
    * ISO 8601; `min_decision` defaults to, and is never below, PT2M).
    */
   events: Record<string, { description: string; offers?: string[]; hold?: string; min_decision?: string }>;
-  confirmation: { status: string };
   revoke: { endpoint: string };
   media: { index: string };
   terms: string;
@@ -67,12 +77,13 @@ export interface AgentPolicy {
 export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy["defaults"]["unsigned"] } = {}): AgentPolicy {
   const usd = (amount: number) => ({ amount, currency: "USD", per: "transaction" as const });
   return {
-    spec: "agent-policy/0.9",
+    spec: SPEC_VERSION,
     site: { name: "Example Air", origin },
 
     connect: {
       mcp: `${origin}/mcp`,
       protected_resource_metadata: `${origin}/.well-known/oauth-protected-resource/mcp`,
+      extension: EXTENSION_ID,
       agents_txt: `${origin}/.well-known/agents.txt`,
     },
 
@@ -94,6 +105,10 @@ export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy[
       "resources/read": { effect: "read" },
       "prompts/list": { effect: "read" },
       "prompts/get": { effect: "read" },
+      // SPEC §11 (v9): the Events extension's methods. Subscribing needs a person: events are per grant.
+      "events/list": { effect: "read" },
+      "events/subscribe": { effect: "read", principal: "required" },
+      "events/unsubscribe": { effect: "read", principal: "required" },
     },
 
     actions: {
@@ -133,7 +148,6 @@ export function buildPolicy(origin: string, overrides: { unsigned?: AgentPolicy[
       "upgrade.available": { description: "An upgrade cleared or is on offer", offers: ["request_upgrade"], hold: "PT2H", min_decision: "PT10M" },
     },
 
-    confirmation: { status: `${origin}/agent-policy/confirmations/{id}` },
     revoke: { endpoint: `${origin}/agent-policy/revoke` },
     media: { index: `${origin}/.well-known/media-index.json` },
     terms: `${origin}/agent-terms`,
@@ -160,8 +174,11 @@ export function matchResource(pattern: string, uri: string): boolean {
   return new RegExp(`^${re}$`).test(uri);
 }
 
-/** SPEC §4.4 step 1: lifecycle messages are always allowed once the signature checks out. */
-export const LIFECYCLE_METHODS = new Set(["initialize", "ping"]);
+/**
+ * SPEC §4.4 step 1: lifecycle messages are always allowed once the signature checks out. `server/discover`
+ * is the 2026-07-28 lifecycle request; `initialize` and `ping` are the 2025-11-25 ones.
+ */
+export const LIFECYCLE_METHODS = new Set(["initialize", "ping", "server/discover"]);
 export const isLifecycle = (method: string) => LIFECYCLE_METHODS.has(method) || method.startsWith("notifications/");
 
 // ================================================================================================

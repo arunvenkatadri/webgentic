@@ -5,9 +5,10 @@
 // costs a network call or the person's attention (introspection, confirmation):
 //   (a) unsigned §4.2       `defaults.unsigned`; rate per IP address, before anything else.
 //   (b) agent    §3.1/§3.2  verify the one Web Bot Auth signature (tag="web-bot-auth"). With a person's
-//                           token it must also cover @method, @target-uri, content-digest, authorization and
-//                           the Agent-Policy-Confirmation / -Offer / -Accept headers when present, carry a
-//                           nonce, and last at most 60 s. 30 s of clock skew is allowed.
+//                           token it must also cover @method, @target-uri, content-digest and authorization,
+//                           carry a nonce, and last at most 60 s. 30 s of clock skew is allowed. Everything
+//                           Agent Policy adds to a message (v9: `_meta` under the extension id, MRTR
+//                           `requestState`) is in the body, so content-digest covers it.
 //   (c) person   §3.3       verify the JWT locally against one of the trusted issuers (`aud` = MCP resource
 //                           URI). Its `authorization_details` is a copy of the grant as of `iat` (§7), and
 //                           `membership` counts only from `members.issuer` (§10).
@@ -17,26 +18,27 @@
 //                           either is `agent_revoked` (in-band, from `permit`).
 // Key directories (§3.2) are cached for their max-age and fetched at most once a second per directory,
 // whatever the keyid or address, and directories not fetched in the last day are capped in total
-// (`defaults.rate.new_directories`, v8); a key that revoked itself at this site (§7) is refused before any fetch.
-// Per JSON-RPC message (`guard`; refusals are MCP tool results or JSON-RPC errors -32040, SPEC §6):
+// (`defaults.rate.new_directories`); a key that revoked itself at this site (§7) is refused before any fetch.
+// Per JSON-RPC message (`mcpHandler`; one message per HTTP request: MCP has had no batches since 2025-06-18):
 //   (g) permit   §4         lifecycle always passes; tools/call against `actions`, resources/read against
-//                           `resources`, the rest against `methods`; precedence §4.2: members §10, the
-//                           token's actions, tier overrides, then the offer (§11.4: person-approved with a
-//                           proof, or automatic within `auto_accept`) or confirmation proof (§5.3), before
-//                           limits (§4.3); then a new confirmation (§5) if one is needed. An offer's
-//                           confirmation lists every open offer from its event, and the person's pick on
-//                           the card is the approval (§11.4). Write and spend, and automatic acceptance,
-//                           use the person's permissions as they are now (v8, §7): the newest answer about
-//                           the grant still within the AS's `agent_policy_grant_max_age` (the token's copy,
-//                           or grant status, kept and reused), and that answer wins where they differ.
+//                           `resources`, the rest (the Events extension's methods too) against `methods`;
+//                           precedence §4.2: members §10, the token's actions, tier overrides, then the
+//                           offer (§11.4: person-approved with a proof, or automatic within `auto_accept`)
+//                           or confirmation proof (§5.3), before limits (§4.3); then a new confirmation (§5)
+//                           if one is needed. Write and spend, and automatic acceptance, use the person's
+//                           permissions as they are now (§7), and an answer about the grant can only narrow
+//                           the token's copy (v9): widening needs a new token.
+//   (h) deliver  §5, §6     a refusal is a tool result (tools/call) or JSON-RPC error -32010. The person is
+//                           asked the MCP way (v9, §5.1): on 2026-07-28 an InputRequiredResult with a URL-mode
+//                           elicitation to the site's approval page and the proof as `requestState`; on
+//                           2025-11-25, error -32042 (URLElicitationRequiredError); to a client that can't
+//                           open a URL, an in-band `needs_confirmation` and a CIBA push through the person's AS.
 import type { Request, Response, NextFunction } from "express";
 import { generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
-import { SignJWT, calculateJwkThumbprint, decodeJwt, jwtVerify, type JWK, type JWTVerifyGetKey } from "jose";
+import { SignJWT, calculateJwkThumbprint, decodeJwt, decodeProtectedHeader, jwtVerify, type JWK, type JWTVerifyGetKey } from "jose";
 import { verify as verifyWebBotAuth, HTTP_MESSAGE_SIGNATURES_DIRECTORY, type RequestDescriptor } from "web-bot-auth";
 import { verifierFromJWK } from "web-bot-auth/crypto";
-import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { autoAcceptFailures, durationMs, isLifecycle, matchResource, minDecisionMs, parseRate, type AgentPolicy, type Confirm, type Limit, type OfferFacts, type Rule } from "./policy.ts";
+import { EXTENSION_ID, autoAcceptFailures, durationMs, isLifecycle, matchResource, minDecisionMs, parseRate, type AgentPolicy, type Confirm, type Limit, type OfferFacts, type Rule } from "./policy.ts";
 import { argsHash, contentDigest } from "./keys.ts";
 import { tokenClock } from "./clock.ts";
 import type { AgentPolicyDetails, ConfirmRequest, DisplayCard, DisplayChoice, EventSubscription, Membership } from "./auth-server.ts";
@@ -49,12 +51,15 @@ export type Reason =
   | "rate_limited"
   | "missing_principal"
   | "action_not_allowed"
+  | "event_not_allowed"
   | "members_only"
   | "unknown_action"
   | "over_limit"
   | "needs_confirmation"
   | "confirmation_denied"
+  | "confirmation_cancelled"
   | "confirmation_mismatch"
+  | "offer_chosen"
   | "offer_invalid"
   | "auto_accept_not_allowed"
   | "grant_status_unavailable"
@@ -67,18 +72,34 @@ const HTTP_STATUS: Partial<Record<Reason, number>> = {
   rate_limited: 429,
 };
 
-/** SPEC §6: JSON-RPC error code for refusals of non-tool methods. */
-export const REFUSAL_RPC_CODE = -32040;
-/** SPEC §5.4 and §11.4 headers. */
-export const CONFIRMATION_HEADER = "agent-policy-confirmation";
-export const OFFER_HEADER = "agent-policy-offer";
-export const ACCEPT_HEADER = "agent-policy-accept";
-/** Signed as extra components whenever present (SPEC §3.2). */
-export const OPTIONAL_COMPONENTS = [CONFIRMATION_HEADER, OFFER_HEADER, ACCEPT_HEADER];
+/**
+ * SPEC §6: JSON-RPC error code for refusals of non-tool methods. v9: -32010, in the range MCP leaves to
+ * implementations (-32000 to -32019); v8's -32040 is in the range 2026-07-28 reserves for MCP itself.
+ */
+export const REFUSAL_RPC_CODE = -32010;
+/** SEP-1036 URLElicitationRequiredError (2025-11-25). */
+export const URL_ELICITATION_REQUIRED = -32042;
+/** SPEC §5.1 (v9): the key of the site's URL-mode request in an InputRequiredResult's `inputRequests`. */
+export const CONFIRM_INPUT_KEY = "agent-policy/confirmation";
+/** MCP 2026-07-28 per-request envelope keys. */
+export const PROTOCOL_VERSION_META = "io.modelcontextprotocol/protocolVersion";
+export const CLIENT_CAPABILITIES_META = "io.modelcontextprotocol/clientCapabilities";
 /** SPEC §3.2: what the one Web Bot Auth signature must also cover when the request carries a token. */
 export const TOKEN_COMPONENTS = ["@method", "@target-uri", "content-digest", "authorization"];
 export const MAX_SIGNATURE_LIFETIME_S = 60;
 export const CLOCK_SKEW_S = 30;
+
+/** SPEC §5.4, §11.4 (v9): what an agent puts in `params._meta["io.github.arunvenkatadri/agent-policy"]`. */
+export interface AgentMeta {
+  /** The site's confirmation proof (a JWS), when the site's ask did not use MRTR's `requestState`. */
+  confirmation?: string;
+  /** The offer this call accepts. */
+  offer?: string;
+  /** `auto`: accepted under the person's `auto_accept` conditions. */
+  accept?: string;
+  /** The agent no longer needs the confirmation the proof is for. */
+  cancel?: boolean;
+}
 
 export class Refusal extends Error {
   constructor(
@@ -101,6 +122,16 @@ export class Refusal extends Error {
   }
 }
 
+/** SPEC §7: one grant status answer. `max_age` (v9): how long this answer may be relied on, in seconds. */
+export interface GrantStatusAnswer {
+  active: boolean;
+  sub?: string;
+  act?: { sub?: string };
+  cnf?: { jkt?: string };
+  authorization_details?: AgentPolicyDetails[];
+  max_age?: number;
+}
+
 /** An authorization server the site trusts (listed in its RFC 9728 metadata). */
 export interface TrustedIssuer {
   issuer: string;
@@ -108,13 +139,14 @@ export interface TrustedIssuer {
   /** RFC 7662: is the token still active? (SPEC §7) */
   introspect: (token: string) => Promise<boolean>;
   /** SPEC §7 grant status: is the grant still active, and what does it allow now? By grant_id. */
-  grantStatus: (
-    grantId: string,
-    resource: string,
-  ) => Promise<{ active: boolean; sub?: string; act?: { sub?: string }; cnf?: { jkt?: string }; authorization_details?: AgentPolicyDetails[] }>;
-  /** SPEC §7 (v8): the AS's `agent_policy_grant_max_age`: how long an answer about a grant may be relied on (≤ 60 s). */
+  grantStatus: (grantId: string, resource: string) => Promise<GrantStatusAnswer>;
+  /**
+   * SPEC §7: how long an answer about a grant may be relied on, in seconds: `agent_policy_grant_max_age` (at
+   * most 60), or, while the site holds a live grant-change subscription at this AS (v9, §7.3),
+   * `agent_policy_grant_events_max_age` (at most 900).
+   */
   grantMaxAgeS: () => Promise<number>;
-  /** SPEC §5.5 (v8): withdraw a card from the person's app; false if the AS can't (no cancel endpoint). */
+  /** SPEC §5.5: withdraw a card from the person's app; false if the AS can't (no cancel endpoint). */
   cancelConfirmation?: (authReqId: string) => Promise<boolean>;
   /** RFC 7009: the site endpoint forwards revocations here (SPEC §7). */
   revoke: (token: string) => Promise<void>;
@@ -150,21 +182,27 @@ export interface GatewayOptions {
   fetchDirectory?: (url: string) => Promise<{ keys: JWK[] }>;
   /** Called for each verified, unrevoked token. */
   onGrant?: (g: GrantSeen) => void;
+  /** Called when a grant is revoked at this site's endpoint (the site ends its event subscriptions, §11.1). */
+  onRevoke?: (grantId: string) => void | Promise<void>;
   /** The site's client_id at every AS (its Client ID Metadata Document URL, SPEC §5.5). */
   clientId?: string;
   /** SPEC §3.2: the least time between two fetches of one key directory, whatever the keyid or address (default 1000 ms). */
   directoryRefetchMs?: number;
   /** SPEC §3.2 (MAY): also limit, per IP address, how often a request may make the gateway fetch a key directory. Off by default. */
   directoryFetchRate?: string;
-  /** SPEC §3.2 (v8): override `defaults.rate.new_directories` (tests). */
+  /** SPEC §3.2: override `defaults.rate.new_directories` (tests). */
   newDirectoryRate?: string;
+  /** SPEC §5.2 (MAY): hold a retry whose confirmation is still pending this long, so the agent need not poll. Default 0. */
+  retryHoldMs?: number;
 }
 
-/** SPEC §7 (v8): the person's permissions, from one answer about the grant: the token's copy or a grant status answer. */
+/** SPEC §7: the person's permissions, from one answer about the grant: the token's copy or a grant status answer. */
 export interface GrantAnswer {
   source: "token" | "grant_status";
   /** When the answer was given (the token's `iat`, or when grant status answered), on the token clock. */
   at: number;
+  /** v9: the answer's own `max_age`, if it carried one (ms). */
+  maxAgeMs?: number;
   actions: string[];
   limits: Record<string, Limit>;
   events: Record<string, EventSubscription>;
@@ -182,12 +220,23 @@ export interface Principal {
   membership?: Membership;
   /** The token's `iat` (ms, token clock): its copy of the grant is an answer given then (SPEC §7). */
   iat: number;
-  /** The token's own copy of `actions`, `limits` and `events`, kept when the current answer replaces them. */
+  /** The token's own copy of `actions`, `limits` and `events`, kept when the current answer narrows them. */
   tokenCopy?: { actions: string[]; limits: Record<string, Limit>; events: Record<string, EventSubscription> };
-  /** SPEC §7 (v8): the answer about the grant this request was decided on. */
+  /** SPEC §7: the answer about the grant this request was decided on. */
   current?: GrantAnswer;
+  /** v9 (§7): what the current answer allows that the token's copy does not (the agent should refresh). */
+  widened?: { actions: string[] };
   /** Revoked at this site or at the AS (SPEC §7): `agent_revoked` for anything an anonymous agent couldn't do. */
   revoked?: "here" | "at the authorization server";
+}
+
+/** SPEC §0 (v9): what the client said it can do, from its capabilities. */
+export interface ClientView {
+  era: "2026-07-28" | "2025-11-25";
+  /** It declared URL-mode elicitation (SEP-1036). */
+  canUrl: boolean;
+  /** It declared this extension. */
+  knowsExtension: boolean;
 }
 
 export interface Caller {
@@ -196,12 +245,17 @@ export interface Caller {
   jkt?: string; // signing key thumbprint == keyid
   ip: string;
   principal?: Principal;
-  /** `Agent-Policy-Confirmation` header, if any. */
+  /** The message's confirmation proof: MRTR `requestState`, or `_meta[ext].confirmation` (SPEC §5.4). */
   proof?: string;
-  /** `Agent-Policy-Offer` header, if any. */
+  /** Where the proof came from. */
+  proofFrom?: "requestState" | "_meta";
+  /** `_meta[ext].offer` (SPEC §11.4). */
   offer?: string;
-  /** `Agent-Policy-Accept` header, if any (`auto`, SPEC §11.4). */
+  /** `_meta[ext].accept` (`auto`, SPEC §11.4). */
   accept?: string;
+  /** SPEC §5.2 (v9): the agent cancels the confirmation its proof is for. */
+  cancel?: boolean;
+  client?: ClientView;
   /** Set by `permit` when an accepted offer sets the price (passed on to the MCP server). */
   price?: { amount: number; currency: string };
 }
@@ -214,22 +268,31 @@ interface Confirmation {
   iss: string;
   action: string;
   argsHash: string;
-  authReqId: string;
+  /** Set when the person was also asked through their AS (CIBA, SPEC §5.5). */
+  authReqId?: string;
   expires: number;
   status: "pending" | "approved" | "denied" | "expired" | "cancelled";
-  proof?: string;
+  /** The proof issued with the ask (SPEC §5.4): honoured once the person approves. */
+  proof: string;
+  proofJti: string;
   /** Its proof has been used (SPEC §5.4: single use). */
   used?: boolean;
   display: DisplayCard;
+  /** What the person sees (on the approval page, or pushed by their AS). */
+  request: ConfirmRequest;
   /** Set when the person is being asked about an event's offers (SPEC §11.4): the event, and the offers on the card. */
   eventId?: string;
   choices?: string[];
-  /** The offer the proof is bound to (SPEC §5.4 `offer_id`): the person's pick. */
+  /** The offer the person picked (SPEC §11.4). */
   offerId?: string;
+  /** The proof for the picked offer, when it is not the one the agent sent (SPEC §11.4, v9 `offer_chosen`). */
+  pickProof?: string;
   /** No later than the earliest `hold_until` on the card (SPEC §5.1). */
   holdUntil?: number;
+  /** Resolves when the person has answered (or the confirmation ended). */
+  settled: Promise<void>;
+  settle: () => void;
 }
-
 /** SPEC §11.2 offer, as the site keeps it. */
 export interface Offer {
   offer_id: string;
@@ -251,7 +314,8 @@ export interface Offer {
   accepted?: { how: "person"; proof_jti: string; at: string } | { how: "auto"; conditions: Record<string, unknown>; at: string };
 }
 
-type Decision = { kind: "forward" } | { kind: "respond"; message: JSONRPCMessage } | { kind: "drop" };
+type JsonRpcRequest = { jsonrpc: "2.0"; id?: string | number; method?: string; params?: any };
+type Decision = { kind: "forward" } | { kind: "respond"; message: Record<string, unknown> } | { kind: "drop" };
 type Signed = Caller & { jkt: string; agent: string };
 
 const DAY_MS = 86_400_000;
@@ -261,7 +325,7 @@ const DIRECTORY_MAX_AGE_MS = 60_000;
 export const DIRECTORY_REFETCH_MS = 1_000;
 const PROOF_TTL_S = 300;
 const CONFIRMATION_TTL_MS = 120_000;
-const PROOF_TYP = "agent-policy-confirmation+jwt";
+export const PROOF_TYP = "agent-policy-confirmation+jwt";
 
 export class Gateway {
   /** Site-side revocations, by grant_id (SPEC §7). */
@@ -272,6 +336,12 @@ export class Gateway {
   private rate = new Map<string, number[]>();
   private spend = new Map<string, { t: number; amount: number }[]>(); // `${sub} ${jkt} ${action}` -> rolling 24 h
   private confirmations = new Map<string, Confirmation>(); // id -> confirmation
+  /** 2025-11-25 clients: the capabilities each key declared in `initialize` (later requests don't repeat them). */
+  private legacyCapabilities = new Map<string, Record<string, any>>();
+  /** SPEC §7.3 (v9): when the AS last said each grant changed (token clock); older answers are not fresh. */
+  private grantChangedAt = new Map<string, number>();
+  /** SPEC §7.3 (v9): when the site's grant-change subscription at each AS last had a gap or ended. */
+  private issuerGapAt = new Map<string, number>();
   private openConfirmation = new Map<string, string>(); // `${sub} ${jkt} ${action} ${argsHash}` -> id
   private usedProofs = new Set<string>(); // proof jti
   /** SPEC §4.3: spend held for open confirmations, by confirmation id (released on use, denial or expiry). */
@@ -292,6 +362,7 @@ export class Gateway {
   readonly revokedKeys = new Set<string>();
   private directoryRate;
   private refetchMs: number;
+  private retryHoldMs: number;
   private rates;
   private proofKey: { privateKey: KeyObject; publicKey: KeyObject };
   private issuers: Map<string, TrustedIssuer>;
@@ -305,6 +376,7 @@ export class Gateway {
     this.directoryRate = opts.directoryFetchRate ? parseRate(opts.directoryFetchRate) : undefined;
     this.newDirectoryRate = parseRate(opts.newDirectoryRate ?? opts.policy.defaults.rate.new_directories);
     this.refetchMs = opts.directoryRefetchMs ?? DIRECTORY_REFETCH_MS;
+    this.retryHoldMs = opts.retryHoldMs ?? 0;
     this.proofKey = generateKeyPairSync("ed25519");
     this.issuers = new Map(opts.issuers.map((i) => [i.issuer, i]));
   }
@@ -316,28 +388,6 @@ export class Gateway {
   // ================================================================================================
   // Per HTTP request: (a)-(d)
   // ================================================================================================
-
-  /** Express middleware: authenticates, then leaves the caller on `req.caller` and `req.auth`. */
-  middleware() {
-    return async (req: Request, res: Response, next: NextFunction) => {
-      try {
-        const caller = await this.authenticate(req);
-        (req as any).caller = caller;
-        // The MCP server reads the verified identities from `extra.authInfo`. `extra` is kept by reference,
-        // so `permit` can add the offer price before the call is forwarded.
-        (req as any).auth = {
-          token: caller.principal?.token ?? "",
-          clientId: caller.agent ?? "unsigned",
-          scopes: [],
-          extra: { sub: caller.principal?.sub, agent: caller.agent, jkt: caller.jkt, membership: caller.principal?.membership },
-        };
-        next();
-      } catch (err) {
-        if (err instanceof Refusal) err.send(res);
-        else next(err);
-      }
-    };
-  }
 
   async authenticate(req: Request): Promise<Caller> {
     const hasToken = !!req.get("authorization");
@@ -363,9 +413,6 @@ export class Gateway {
       this.checkRate(caller);
       if (caller.principal) await this.checkRevoked(caller.principal, caller as Signed);
     }
-    caller.proof = req.get(CONFIRMATION_HEADER);
-    caller.offer = req.get(OFFER_HEADER);
-    caller.accept = req.get(ACCEPT_HEADER);
     return caller;
   }
 
@@ -462,7 +509,7 @@ export class Gateway {
   private async verifySignature(req: Request, hasToken: boolean, selfRevocation = false): Promise<{ agent: string; jkt: string }> {
     this.checkDigest(req, hasToken || selfRevocation);
     // SPEC §7: a key's revocation of itself must cover its body and carry a nonce, like a request with a token.
-    const required = hasToken ? [...TOKEN_COMPONENTS, ...OPTIONAL_COMPONENTS.filter((h) => req.get(h))] : selfRevocation ? ["content-digest"] : [];
+    const required = hasToken ? TOKEN_COMPONENTS : selfRevocation ? ["content-digest"] : [];
     let rateRefusal: Refusal | undefined;
     try {
       const v = await verifyWebBotAuth(this.descriptor(req), {
@@ -567,38 +614,89 @@ export class Gateway {
     recent.push(now);
     this.rate.set(key, recent);
   }
-
   // ================================================================================================
-  // Per JSON-RPC message: (e)
+  // Per JSON-RPC message: (g), (h)
   // ================================================================================================
 
   /**
-   * Put the gateway between the MCP transport and the server: every incoming message (each one in a
-   * legacy batch, too) is checked; refused requests are answered here and never reach the server.
-   * Call after `server.connect(transport)`.
+   * The MCP endpoint: authenticate the HTTP request, read what the client declared and what it put in the
+   * message for Agent Policy, decide, and either answer here or pass the message on to `forward` (the MCP
+   * server). The verified identities go to the server in `req.auth` (`extra`: sub, agent, jkt, grant_id,
+   * membership, and the offer's binding price when one was accepted).
    */
-  guard(transport: Transport, caller: Caller, authExtra?: Record<string, unknown>) {
-    const forward = transport.onmessage!;
-    transport.onmessage = (message, extra) => {
-      this.decide(caller, message).then(
-        (d) => {
-          if (d.kind === "forward") {
-            if (authExtra) authExtra.price = caller.price;
-            forward(message, extra);
-          } else if (d.kind === "respond") void transport.send(d.message);
-        },
-        (err) => {
-          const id = (message as { id?: string | number }).id;
-          if (id !== undefined) void transport.send({ jsonrpc: "2.0", id, error: { code: -32603, message: String(err) } });
-        },
-      );
+  mcpHandler(forward: (req: Request, res: Response, body: unknown) => void | Promise<void>) {
+    return async (req: Request, res: Response, next: NextFunction) => {
+      let caller: Caller;
+      try {
+        caller = await this.authenticate(req);
+      } catch (err) {
+        if (err instanceof Refusal) return void err.send(res);
+        return next(err);
+      }
+      const msg = req.body as JsonRpcRequest | JsonRpcRequest[] | undefined;
+      if (Array.isArray(msg)) {
+        // MCP removed JSON-RPC batches in 2025-06-18; this profile targets 2025-11-25 and 2026-07-28.
+        return void res.status(400).json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "JSON-RPC batches are not part of MCP since 2025-06-18; send one message per request" } });
+      }
+      this.readMessage(req, caller, msg);
+      const extra: Record<string, unknown> = {
+        sub: caller.principal?.sub,
+        agent: caller.agent,
+        jkt: caller.jkt,
+        grant_id: caller.principal && !caller.principal.revoked ? caller.principal.grantId : undefined,
+        membership: caller.principal?.membership,
+      };
+      (req as any).auth = { token: caller.principal?.token ?? "", clientId: caller.agent ?? "unsigned", scopes: [], extra };
+      try {
+        const d = msg?.method ? await this.decide(caller, msg) : ({ kind: "forward" } as Decision);
+        if (d.kind === "respond") return void res.json(d.message);
+        if (d.kind === "drop") return void res.status(202).end();
+        extra.price = caller.price;
+        if (msg?.params && msg.method === "tools/call") {
+          // The site's own MRTR state ends here: the MCP server behind the gateway never asked for input.
+          delete msg.params.requestState;
+          delete msg.params.inputResponses;
+        }
+        await forward(req, res, msg);
+      } catch (err) {
+        const id = msg?.id;
+        if (id === undefined) return void res.status(500).end();
+        res.json({ jsonrpc: "2.0", id, error: { code: -32603, message: String(err) } });
+      }
     };
   }
 
-  async decide(caller: Caller, message: JSONRPCMessage): Promise<Decision> {
-    const msg = message as { id?: string | number; method?: string; params?: any };
+  /** SPEC §0 (v9): the client's era and capabilities, and what the message carries for Agent Policy. */
+  private readMessage(req: Request, caller: Caller, msg: JsonRpcRequest | undefined) {
+    const params = msg?.params ?? {};
+    const meta = (params._meta ?? {}) as Record<string, any>;
+    const who = caller.jkt ?? `ip ${caller.ip}`;
+    let caps: Record<string, any>;
+    let era: ClientView["era"];
+    if (meta[PROTOCOL_VERSION_META]) {
+      era = "2026-07-28";
+      caps = meta[CLIENT_CAPABILITIES_META] ?? {};
+    } else {
+      era = "2025-11-25";
+      if (msg?.method === "initialize") this.legacyCapabilities.set(who, params.capabilities ?? {});
+      caps = this.legacyCapabilities.get(who) ?? {};
+    }
+    caller.client = { era, canUrl: !!caps.elicitation?.url, knowsExtension: !!caps.extensions?.[EXTENSION_ID] };
+    const ours = (meta[EXTENSION_ID] ?? {}) as AgentMeta;
+    caller.offer = typeof ours.offer === "string" ? ours.offer : undefined;
+    caller.accept = ours.accept === undefined ? undefined : String(ours.accept);
+    const state = typeof params.requestState === "string" ? params.requestState : undefined;
+    caller.proof = state ?? (typeof ours.confirmation === "string" ? ours.confirmation : undefined);
+    caller.proofFrom = state ? "requestState" : caller.proof ? "_meta" : undefined;
+    const answer = params.inputResponses?.[CONFIRM_INPUT_KEY]?.action;
+    caller.cancel = ours.cancel === true || answer === "decline" || answer === "cancel";
+    void req;
+  }
+
+  async decide(caller: Caller, msg: JsonRpcRequest): Promise<Decision> {
     if (!msg.method || isLifecycle(msg.method)) return { kind: "forward" }; // SPEC §4.4 step 1 (and responses)
     const isTool = msg.method === "tools/call";
+    const modern = caller.client?.era === "2026-07-28";
     try {
       await this.permit(caller, msg.method, msg.params ?? {});
       return { kind: "forward" };
@@ -606,6 +704,44 @@ export class Gateway {
       if (!(err instanceof Refusal)) throw err;
       if (msg.id === undefined) return { kind: "drop" };
       const body = err.body();
+      const conf = err.reason === "needs_confirmation" ? (err.extra.confirmation as PublicConfirmation | undefined) : undefined;
+      if (conf && isTool && caller.client?.canUrl) {
+        const { proof, ...shown } = conf;
+        const message = `${this.opts.policy.site.name}: ${err.detail}. Open this page to review it.`;
+        const ours = { agent_policy_refusal: { ...body.agent_policy_refusal, confirmation: shown } };
+        if (modern) {
+          // SPEC §5.1 (v9), MCP 2026-07-28 MRTR: a URL-mode elicitation to the site's approval page. The proof is
+          // the `requestState` (integrity-protected, bound to the person, the key and the call); the client
+          // echoes it on its retry, which is how the site learns the person has answered.
+          return {
+            kind: "respond",
+            message: {
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                resultType: "input_required",
+                inputRequests: { [CONFIRM_INPUT_KEY]: { method: "elicitation/create", params: { mode: "url", url: conf.url, message } } },
+                requestState: proof,
+                _meta: { [EXTENSION_ID]: ours },
+              },
+            },
+          };
+        }
+        // SPEC §5.1 (v9), 2025-11-25: SEP-1036 URLElicitationRequiredError. Our details (and the proof, for the
+        // retry's `_meta`) ride in the elicitation's own `_meta`, the one place clients keep (SPEC §5.6 gap).
+        return {
+          kind: "respond",
+          message: {
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: {
+              code: URL_ELICITATION_REQUIRED,
+              message: err.detail,
+              data: { elicitations: [{ mode: "url", elicitationId: conf.id, url: conf.url, message, _meta: { [EXTENSION_ID]: { agent_policy_refusal: { ...body.agent_policy_refusal } } } }] },
+            },
+          },
+        };
+      }
       if (isTool) {
         // SPEC §6 in-band: a tool result, so stock MCP clients show it to the model.
         return {
@@ -613,11 +749,11 @@ export class Gateway {
           message: {
             jsonrpc: "2.0",
             id: msg.id,
-            result: { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, isError: true },
+            result: { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, isError: true, ...(modern ? { resultType: "complete" } : {}) },
           },
         };
       }
-      // SPEC §6 in-band for any other method: JSON-RPC error -32040 with the body in `data`.
+      // SPEC §6 in-band for any other method: JSON-RPC error -32010 with the body in `data`.
       return { kind: "respond", message: { jsonrpc: "2.0", id: msg.id, error: { code: REFUSAL_RPC_CODE, message: err.message, data: body } } };
     }
   }
@@ -685,16 +821,36 @@ export class Gateway {
         members: { issuer: policy.members.issuer, program: policy.members.program },
       });
     }
-    // SPEC §7 (v8): write and spend are decided on the person's permissions as they are now: the newest
-    // fresh answer about the grant (the token's copy, or grant status). Reads read nothing from the grant.
+    // SPEC §11.1 (v9): an Events subscription is per grant, and only for a type the person allows now.
+    if (method === "events/subscribe") {
+      const type = String(params.name ?? "");
+      if (!policy.events[type]) throw new Refusal("event_not_allowed", `${type} is not an event type in agent-policy.json`, { event: type });
+      await this.currentGrant(p, caller as Signed, false);
+      if (!p.events[type]) {
+        throw new Refusal("event_not_allowed", `the person's grant does not ask for ${type}`, {
+          event: type,
+          checked_against: p.current?.source ?? "token",
+          ...(p.tokenCopy?.events[type] ? { token_out_of_date: true } : {}),
+        });
+      }
+      if (params.delivery?.mode !== "webhook") throw new Refusal("event_not_allowed", "this site delivers Agent Policy events by webhook only (SPEC §11.1)", { event: type });
+      return;
+    }
+    // SPEC §7: write and spend are decided on the person's permissions as they are now: the token's copy,
+    // narrowed by the newest fresh answer about the grant. Reads read nothing from the grant.
     if (rule.effect !== "read") await this.currentGrant(p, caller as Signed, caller.accept !== undefined);
     // SPEC §4.2 step 5: the grant limits write and spend only. Reads follow the anonymous rule.
     if (rule.effect !== "read" && !p.actions.includes(name)) {
-      const stale = p.current?.source === "grant_status" && !!p.tokenCopy?.actions.includes(name);
+      const removed = p.current?.source === "grant_status" && !!p.tokenCopy?.actions.includes(name);
+      const added = !!p.widened?.actions.includes(name);
       throw new Refusal(
         "action_not_allowed",
-        stale ? `the person no longer allows ${name} (grant status; the token's copy is out of date)` : `the person's token does not allow ${name}`,
-        { action: name, allowed: p.actions, checked_against: p.current?.source ?? "token", ...(stale ? { token_out_of_date: true } : {}) },
+        removed
+          ? `the person no longer allows ${name} (grant status; the token's copy is out of date)`
+          : added
+            ? `the person now allows ${name} (grant status), but this token's copy does not, and an answer about the grant can only narrow a token: get a new token from the grant and retry`
+            : `the person's token does not allow ${name}`,
+        { action: name, allowed: p.actions, checked_against: p.current?.source ?? "token", ...(removed || added ? { token_out_of_date: true } : {}) },
       );
     }
     if (kind !== "tool") {
@@ -707,11 +863,18 @@ export class Gateway {
     const hash = argsHash(args);
     const eff = this.effective(rule, p); // SPEC §4.2 step 6: tier overrides decide `confirm` and the ceiling
 
+    // SPEC §5.2 (v9): the agent cancels the confirmation its proof is for (an MRTR retry answering `decline`
+    // or `cancel`, or `_meta` `cancel: true` with the proof). Nothing runs.
+    if (caller.cancel) {
+      if (!caller.proof) throw new Refusal("confirmation_mismatch", "cancel needs the proof of the confirmation to cancel", { action: name });
+      throw await this.cancelConfirmation(caller.proof, p, c, name);
+    }
+
     // SPEC §4.2 step 7, §11.4: the offer, and how it was decided.
-    if (caller.accept !== undefined && !caller.offer) throw new Refusal("offer_invalid", "Agent-Policy-Accept needs an Agent-Policy-Offer", { action: name });
-    // SPEC §11.4 (v8): one way of deciding per call, so the site's record of who decided is never ambiguous.
+    if (caller.accept !== undefined && !caller.offer) throw new Refusal("offer_invalid", "accept needs an offer", { action: name });
+    // SPEC §11.4: one way of deciding per call, so the site's record of who decided is never ambiguous.
     if (caller.accept !== undefined && caller.proof) {
-      throw new Refusal("offer_invalid", "send Agent-Policy-Accept: auto or a confirmation proof, not both; the proof was not used up", { action: name, offer_id: caller.offer });
+      throw new Refusal("offer_invalid", "send accept: \"auto\" or a confirmation proof, not both; the proof was not used up", { action: name, offer_id: caller.offer });
     }
     // Starting a card (an offer, no proof, not automatic): the offer sent only names the event; its own hold
     // and limits are checked with the event's other offers when the card is drawn (SPEC §11.4).
@@ -722,8 +885,18 @@ export class Gateway {
     // action's `confirm` or the member's tier. An automatic one needs none: the conditions were checked.
     const needsConfirm = offer ? !auto : eff.confirm === "principal";
 
-    // SPEC §5.3: the proof is checked before limits.
-    const proved = needsConfirm && caller.proof ? await this.verifyProof(caller.proof, p.sub, c.jkt, name, hash, offer?.offer_id) : undefined;
+    // SPEC §5.3: the proof is checked before limits: first that it is this call's, then that the person approved.
+    let proved = needsConfirm && caller.proof ? await this.verifyProof(caller.proof, p.sub, c.jkt, name, hash, offer?.offer_id) : undefined;
+    if (proved) proved = await this.approved(proved, c, p, name);
+    // SPEC §5.4 (v9): a client that does not know this extension can't send the proof. Its retry of the
+    // identical call (same person, key, action and arguments) stands for it.
+    if (needsConfirm && !proved && !caller.proof && !offer && !caller.client?.knowsExtension) {
+      const open = this.confirmations.get(this.openConfirmation.get(this.confirmKey(p, c.jkt, name, hash)) ?? "");
+      if (open) {
+        await this.refresh(open);
+        if (open.status === "approved" && !open.used) proved = { jti: open.proofJti, confirmationId: open.id };
+      }
+    }
     const proofJti = proved?.jti;
 
     // SPEC §4.1, §4.3 (step 8): the person's own limits, priced by the site or by the offer's binding price.
@@ -783,10 +956,11 @@ export class Gateway {
   /**
    * SPEC §11.4 automatic acceptance: the person's `auto_accept` for the offer's event type, as it is now,
    * must name this action, every condition must hold against the offer's facts, and the price must be 0.
-   * "As it is now" is the grant status (SPEC §7), asked for this call: the person may have changed or
-   * turned off the rule at their AS since the token was issued, and the token's copy is not used. If grant
-   * status can't be had, or names another person, agent or key, the call is refused (fails closed: the
-   * agent puts the offer to the person). Returns the conditions that held (recorded with the acceptance).
+   * "As it is now" is the grant status (SPEC §7): the person may have changed or turned off the rule at
+   * their AS since the token was issued. v9: an answer can only narrow the token, so the token's copy of
+   * the rule must hold as well. If grant status can't be had, or names another person, agent or key, the
+   * call is refused (fails closed: the agent puts the offer to the person). Returns the conditions that
+   * held (recorded with the acceptance).
    */
   private async checkAutoAccept(o: Offer, accept: string, p: Principal, c: Signed): Promise<Record<string, unknown>> {
     const refuse = (why: string, stale = false) =>
@@ -796,11 +970,12 @@ export class Gateway {
         checked_against: p.current?.source ?? "grant_status",
         ...(stale ? { token_out_of_date: true } : {}),
       });
-    if (accept !== "auto") throw refuse(`Agent-Policy-Accept must be "auto", not "${accept}"`);
+    if (accept !== "auto") throw refuse(`accept must be "auto", not "${accept}"`);
     const cur = p.current ?? (await this.currentGrant(p, c, true));
     const conditions = cur.events[o.eventType]?.auto_accept?.[o.action];
+    const tokenRule = (p.tokenCopy ?? cur).events[o.eventType]?.auto_accept?.[o.action];
     if (!conditions) {
-      const inToken = cur.source === "grant_status" && !!p.tokenCopy?.events[o.eventType]?.auto_accept?.[o.action];
+      const inToken = cur.source === "grant_status" && !!tokenRule;
       throw refuse(
         inToken
           ? `the person has turned off auto_accept for ${o.action} on ${o.eventType} (grant status; the token's copy is out of date); put the offer to the person`
@@ -808,42 +983,43 @@ export class Gateway {
         inToken,
       );
     }
-    const why = autoAcceptFailures(conditions, o);
-    if (why.length) {
-      const tokenRule = p.tokenCopy?.events[o.eventType]?.auto_accept?.[o.action];
-      throw refuse(why.join("; "), cur.source === "grant_status" && JSON.stringify(tokenRule) !== JSON.stringify(conditions));
-    }
+    if (!tokenRule) throw refuse(`the person now allows auto_accept for ${o.action} on ${o.eventType}, but this token's copy does not, and an answer can only narrow a token; put the offer to the person`, true);
+    const differs = JSON.stringify(tokenRule) !== JSON.stringify(conditions);
+    const why = [...autoAcceptFailures(conditions, o), ...(differs ? autoAcceptFailures(tokenRule, o).map((w) => `the token's copy of the rule: ${w}`) : [])];
+    if (why.length) throw refuse(why.join("; "), cur.source === "grant_status" && differs);
     return conditions;
   }
 
-  // --- SPEC §7 (v8) the person's permissions as they are now ---------------------------------------
+  // --- SPEC §7 the person's permissions as they are now ---------------------------------------
 
   /**
-   * SPEC §7 (v8): the grant decides; a token carries a copy of it as of its `iat`. A write or spend is
-   * checked against the newest answer about the grant that is still fresh (no older than the AS's
-   * `agent_policy_grant_max_age`, at most 60 s): the token's own copy, or a grant status answer this site
-   * keeps. If neither is fresh, the site asks grant status now and keeps the answer. Where the answer
-   * differs from the token's copy, the answer wins, in both directions. Grant status that can't be had is
-   * `grant_status_unavailable` (or, for an automatic acceptance, `auto_accept_not_allowed`: the offer goes
-   * to the person); an inactive grant is `agent_revoked`. The answer replaces the token's
-   * `actions`, `limits` and `events` on `p` for the rest of this request.
+   * SPEC §7: the grant decides; a token carries a copy of it as of its `iat`. A write or spend is checked
+   * against the newest answer about the grant that is still fresh: the token's own copy, or a grant status
+   * answer this site keeps. Fresh means: no older than the answer's own `max_age` if it has one (v9), else
+   * the AS's `agent_policy_grant_max_age`; not dated more than the 30 s clock skew in the future (v9); and
+   * not older than the last change the AS pushed for the grant (v9, §7.3). If neither is fresh, the site asks
+   * grant status now and keeps the answer. v9: an answer can only narrow the token's copy (actions both
+   * allow, the lower limit, event types and auto_accept rules both have); what it adds needs a new token.
+   * Grant status that can't be had is `grant_status_unavailable` (or, for an automatic acceptance,
+   * `auto_accept_not_allowed`: the offer goes to the person); an inactive grant is `agent_revoked`.
    */
   private async currentGrant(p: Principal, c: Signed, auto: boolean): Promise<GrantAnswer> {
     if (p.current) return p.current;
     const iss = this.issuers.get(p.iss)!;
     const maxAgeMs = (await iss.grantMaxAgeS().catch(() => 0)) * 1000;
     const now = tokenClock.now();
+    const changed = Math.max(this.grantChangedAt.get(p.grantId) ?? -Infinity, this.issuerGapAt.get(p.iss) ?? -Infinity);
     const fromToken: GrantAnswer = { source: "token", at: p.iat, actions: p.actions, limits: p.limits, events: p.events };
     const kept = this.grantAnswers.get(p.grantId);
-    let answer = [fromToken, kept]
-      .filter((a): a is GrantAnswer => !!a && now - a.at >= 0 && now - a.at < maxAgeMs)
-      .sort((a, b) => b.at - a.at)[0];
+    const fresh = (a: GrantAnswer | undefined): a is GrantAnswer =>
+      !!a && now - a.at >= -CLOCK_SKEW_S * 1000 && now - a.at < Math.min(maxAgeMs, a.maxAgeMs ?? Infinity) && a.at >= changed;
+    let answer = [fromToken, kept].filter(fresh).sort((a, b) => b.at - a.at)[0];
     if (!answer) {
       const unavailable = (why: string) =>
         auto
           ? new Refusal("auto_accept_not_allowed", `${why}; put the offer to the person`, { checked_against: "grant_status" })
           : new Refusal("grant_status_unavailable", `${why}; try again shortly`, { checked_against: "grant_status", retry_after: 5 });
-      let st: Awaited<ReturnType<TrustedIssuer["grantStatus"]>>;
+      let st: GrantStatusAnswer;
       try {
         this.grantStatusAsks++;
         st = await iss.grantStatus(p.grantId, this.opts.policy.connect.mcp);
@@ -855,15 +1031,44 @@ export class Gateway {
         throw new Refusal("agent_revoked", "the person's grant to this agent is not active (grant status)", { grant_id: p.grantId });
       }
       if (st.sub !== p.sub || st.act?.sub !== c.agent || st.cnf?.jkt !== c.jkt) throw new Refusal("agent_revoked", "grant status names a different person, agent or key", { grant_id: p.grantId });
-      answer = { source: "grant_status", at: now, ...detailsOf(st.authorization_details) };
-      this.grantAnswers.set(p.grantId, answer);
+      answer = this.keepAnswer(p.grantId, st);
     }
     p.tokenCopy = { actions: p.actions, limits: p.limits, events: p.events };
-    p.actions = answer.actions;
-    p.limits = answer.limits;
-    p.events = answer.events;
+    if (answer.source === "grant_status") {
+      p.actions = p.tokenCopy.actions.filter((a) => answer.actions.includes(a));
+      p.widened = { actions: answer.actions.filter((a) => !p.tokenCopy!.actions.includes(a)) };
+      p.limits = narrowLimits(p.tokenCopy.limits, answer.limits);
+      p.events = narrowEvents(p.tokenCopy.events, answer.events);
+    }
     p.current = answer;
     return answer;
+  }
+
+  /** Keep a grant status answer as the newest this site has about the grant (SPEC §7). */
+  private keepAnswer(grantId: string, st: GrantStatusAnswer): GrantAnswer {
+    const answer: GrantAnswer = {
+      source: "grant_status",
+      at: tokenClock.now(),
+      ...(typeof st.max_age === "number" ? { maxAgeMs: Math.max(0, st.max_age) * 1000 } : {}),
+      ...detailsOf(st.authorization_details),
+    };
+    this.grantAnswers.set(grantId, answer);
+    return answer;
+  }
+
+  /**
+   * SPEC §7.3 (v9): the AS pushed `agent_policy.grant_changed` for this grant (through the MCP Events
+   * extension). Every answer from before `at`, the token's copy included, stops being fresh.
+   */
+  grantChanged(grantId: string, at: number) {
+    this.grantChangedAt.set(grantId, Math.max(at, this.grantChangedAt.get(grantId) ?? -Infinity));
+    this.grantAnswers.delete(grantId);
+  }
+
+  /** SPEC §7.3 (v9): the site's grant-change subscription at an AS had a gap or ended: forget its answers. */
+  dropAnswers(issuer: string) {
+    this.issuerGapAt.set(issuer, tokenClock.now());
+    this.grantAnswers.clear();
   }
 
   // --- SPEC §4.3 limits -------------------------------------------------------------------------
@@ -923,8 +1128,9 @@ export class Gateway {
         amount,
         limit: { amount: t.limit.amount, currency, per: t.limit.per, remaining: t.remaining },
         ...(p.current ? { checked_against: p.current.source } : {}),
-        // SPEC §7 (v8): the person changed this limit at their AS since the token was issued.
-        ...(p.current?.source === "grant_status" && JSON.stringify(p.tokenCopy?.limits[action]) !== JSON.stringify(p.limits[action]) ? { token_out_of_date: true } : {}),
+        // SPEC §7: the person changed this limit at their AS since the token was issued (lowered, or, v9,
+        // raised: an answer only narrows the token, so a raised limit needs the agent's refreshed token).
+        ...(p.current?.source === "grant_status" && JSON.stringify(p.tokenCopy?.limits[action]) !== JSON.stringify(p.current.limits[action]) ? { token_out_of_date: true } : {}),
       },
     );
   }
@@ -981,6 +1187,10 @@ export class Gateway {
   /**
    * SPEC §5.3 when the call carries no proof. With an offer, this is how the event's offers are put to the
    * person (§11.4): one card with every open offer as a choice; picking one is the approval.
+   * v9 (§5.1): the person is asked on the site's own approval page, which the agent's client opens through
+   * a URL-mode elicitation. Only when the client can't open a URL does the site push the card through the
+   * person's AS (CIBA, §5.5) instead. The proof is issued now, with the ask, and honoured once the person
+   * approves (§5.4).
    */
   private async confirm(caller: Signed, p: Principal, action: string, args: Record<string, unknown>, price?: { amount: number; currency: string }, offer?: Offer) {
     const hash = argsHash(args);
@@ -997,8 +1207,8 @@ export class Gateway {
       if (open.status === "pending" || open.status === "approved") {
         throw new Refusal(
           "needs_confirmation",
-          open.status === "approved" ? "the person approved; fetch the proof from status_url and retry with it" : "waiting for the person to approve",
-          { action, confirmation: this.publicConfirmation(open) },
+          open.status === "approved" ? "the person approved; retry with the proof" : "waiting for the person to approve",
+          { action, ...(offer ? { offer_id: offer.offer_id } : {}), confirmation: this.publicConfirmation(open) },
         );
       }
       // SPEC §5.3: expired unanswered: the person never said no, so the next call asks again.
@@ -1029,28 +1239,40 @@ export class Gateway {
           ...(price ? { amount: price.amount, currency: price.currency } : {}), // always the site's own price (SPEC §5.1)
           items: text.items,
         };
-    const started = await iss.startConfirmation({
+    const request: ConfirmRequest = {
       client_id: this.opts.clientId ?? this.opts.policy.site.origin,
       login_hint: p.sub,
       binding_message: display.summary, // SPEC §5.5: the summary only
       authorization_details: [{ type: "agent-policy-confirmation", agent: caller.agent, display }],
-    });
+    };
+    // SPEC §5.5 (v9): CIBA only when the agent's client can't open the approval page.
+    const started = caller.client?.canUrl ? undefined : await iss.startConfirmation(request);
+    const id = `c_${randomUUID().slice(0, 8)}`;
+    // SPEC §5.1: no later than the earliest hold_until of the offers on the card.
+    const expires = Math.min(Date.now() + CONFIRMATION_TTL_MS, started ? Date.now() + started.expiresIn * 1000 : Infinity, holdUntil ?? Infinity);
+    const proof = await this.mintProof({ id, sub: p.sub, jkt: caller.jkt, action, argsHash: hash, offerId: offer?.offer_id, holdUntil });
+    let settle!: () => void;
+    const settled = new Promise<void>((r) => (settle = r));
     const c: Confirmation = {
-      id: `c_${randomUUID().slice(0, 8)}`,
+      id,
       sub: p.sub,
       jkt: caller.jkt,
       agent: caller.agent,
       iss: p.iss,
       action,
       argsHash: hash,
-      authReqId: started.authReqId,
-      // SPEC §5.1: no later than the earliest hold_until of the offers on the card.
-      expires: Math.min(Date.now() + CONFIRMATION_TTL_MS, Date.now() + started.expiresIn * 1000, holdUntil ?? Infinity),
+      authReqId: started?.authReqId,
+      expires,
       status: "pending",
+      proof,
+      proofJti: String(decodeJwt(proof).jti),
       display,
+      request,
       eventId: offer?.eventId,
       choices: offer ? offers.map((o) => o.offer_id) : undefined,
       holdUntil,
+      settled,
+      settle,
     };
     this.confirmations.set(c.id, c);
     this.openConfirmation.set(reqKey, c.id);
@@ -1073,49 +1295,111 @@ export class Gateway {
     });
   }
 
-  private publicConfirmation(c: Confirmation) {
+  /** SPEC §5.1 (v9): what the agent is told. `proof` goes in MRTR `requestState`, or in the body for `_meta`. */
+  private publicConfirmation(c: Confirmation): PublicConfirmation {
     return {
       id: c.id,
-      status_url: this.opts.policy.confirmation.status.replace("{id}", c.id),
-      url: `${this.opts.policy.site.origin}/approve/${c.id}`, // SPEC §5.5 link fallback
+      url: `${this.opts.policy.site.origin}/approve/${c.id}`, // the site's approval page (URL-mode elicitation)
       expires: new Date(c.expires).toISOString(),
       display: c.display,
+      ...(c.authReqId ? { pushed_to: c.iss } : {}),
+      proof: c.proof,
     };
   }
 
+  /** Bring a confirmation up to date: expiry, and the person's answer at their AS if it was pushed there. */
   private async refresh(c: Confirmation) {
     if (c.status !== "pending") return;
     if (Date.now() > c.expires) {
       c.status = "expired";
       this.reservations.delete(c.id);
+      c.settle();
       return;
     }
+    if (!c.authReqId) return; // asked on the site's own page: the answer is recorded when given
     const answer = await this.issuers.get(c.iss)!.confirmationStatus(c.authReqId);
-    c.status = answer.status;
-    if (c.status === "denied") this.reservations.delete(c.id);
-    if (c.status === "approved" && c.choices) {
-      // SPEC §11.4: the person's pick on the card is the approval; the proof is bound to that offer and its args.
-      const chosen = answer.choice ? this.offers.get(answer.choice) : c.choices.length === 1 ? this.offers.get(c.choices[0]) : undefined;
-      if (!chosen || !c.choices.includes(chosen.offer_id) || chosen.used) {
-        c.status = "denied";
-        this.reservations.delete(c.id);
-        return;
-      }
-      c.offerId = chosen.offer_id;
-      c.action = chosen.action;
-      c.argsHash = argsHash(chosen.args);
-    }
-    if (c.status === "approved") {
-      c.proof = await this.mintProof(c);
-      // The hold lasts as long as the proof can be used; then it lapses on its own.
-      const exp = Number(decodeJwt(c.proof).exp) * 1000;
-      for (const r of this.reservations.get(c.id) ?? []) r.until = exp;
-    } else if (c.status === "denied") this.reservations.delete(c.id);
+    if (answer.status !== "pending") await this.record(c, answer.status === "approved", answer.choice);
   }
 
-  /** SPEC §5.5 (v8): the site's own record of a confirmation, for its link page. */
+  /**
+   * The person's answer, from the approval page or their AS. On a card with choices the pick is the
+   * approval (SPEC §11.4); a pick that is not on the card, or already used, is a no.
+   */
+  private async record(c: Confirmation, approve: boolean, choice?: string) {
+    if (c.status !== "pending") return;
+    if (approve && c.choices) {
+      const chosen = choice ? this.offers.get(choice) : c.choices.length === 1 ? this.offers.get(c.choices[0]) : undefined;
+      if (!chosen || !c.choices.includes(chosen.offer_id) || chosen.used) approve = false;
+      else {
+        c.offerId = chosen.offer_id;
+        if (chosen.offer_id !== String(decodeJwt(c.proof).offer_id)) {
+          // v9: the person picked another offer than the agent sent: a proof for that one (`offer_chosen`).
+          c.pickProof = await this.mintProof({ id: c.id, sub: c.sub, jkt: c.jkt, action: chosen.action, argsHash: argsHash(chosen.args), offerId: chosen.offer_id, holdUntil: Date.parse(chosen.hold_until) });
+        }
+      }
+    }
+    c.status = approve ? "approved" : "denied";
+    if (approve) {
+      // The hold lasts as long as the proof can be used; then it lapses on its own.
+      const exp = Number(decodeJwt(c.pickProof ?? c.proof).exp) * 1000;
+      for (const r of this.reservations.get(c.id) ?? []) r.until = exp;
+    } else this.reservations.delete(c.id);
+    c.settle();
+  }
+
+  /**
+   * SPEC §5.3, §5.4 (v9): the proof is this call's; is it approved? Pending: the same needs_confirmation
+   * (after holding the retry up to `retryHoldMs`, MAY). Denied: confirmation_denied. Expired unanswered:
+   * undefined (the call asks again). On a card where the person picked another offer than the one this
+   * call carries: `offer_chosen`, with the proof for the pick.
+   */
+  private async approved(proved: { jti: string; confirmationId: string }, caller: Signed, p: Principal, action: string): Promise<{ jti: string; confirmationId: string } | undefined> {
+    const c = this.confirmations.get(proved.confirmationId);
+    if (!c) throw new Refusal("confirmation_mismatch", "the proof is for a confirmation this site does not know", { action });
+    await this.refresh(c);
+    if (c.status === "pending" && this.retryHoldMs > 0) {
+      await Promise.race([c.settled, new Promise((r) => setTimeout(r, Math.max(0, Math.min(this.retryHoldMs, c.expires - Date.now()))))]);
+      await this.refresh(c);
+    }
+    const shown = { action, confirmation: this.publicConfirmation(c) };
+    if (c.status === "pending") throw new Refusal("needs_confirmation", "waiting for the person to approve", shown);
+    if (c.status === "denied") {
+      for (const [k, id] of this.openConfirmation) if (id === c.id) this.openConfirmation.delete(k);
+      throw new Refusal("confirmation_denied", "the person said no", shown);
+    }
+    if (c.status === "expired") {
+      for (const [k, id] of this.openConfirmation) if (id === c.id) this.openConfirmation.delete(k);
+      return undefined;
+    }
+    if (c.pickProof && proved.jti === c.proofJti) {
+      const chosen = this.offers.get(c.offerId!)!;
+      throw new Refusal("offer_chosen", `the person picked ${chosen.offer_id} (${chosen.display.summary}); call it with this proof`, {
+        action: chosen.action,
+        offer_id: chosen.offer_id,
+        args: chosen.args,
+        confirmation: { id: c.id, proof: c.pickProof },
+      });
+    }
+    void caller;
+    void p;
+    return proved;
+  }
+
+  /** SPEC §5.5: the site's own record of a confirmation, for its approval page and tests. */
   confirmationState(id: string) {
     return this.confirmations.get(id)?.status;
+  }
+
+  /** Test hook: wait until the person has answered (the site's own record), then return the status. */
+  async settled(id: string, timeoutMs = 10_000) {
+    const c = this.confirmations.get(id);
+    if (!c) return undefined;
+    const deadline = Date.now() + timeoutMs;
+    while (c.status === "pending" && Date.now() < deadline) {
+      await Promise.race([c.settled, new Promise((r) => setTimeout(r, 20))]);
+      await this.refresh(c);
+    }
+    return c.status;
   }
 
   /** Test hook: let a pending confirmation run out. */
@@ -1127,10 +1411,11 @@ export class Gateway {
 
   /**
    * SPEC §5.4: a JWS bound to sub, cnf.jkt, the action, the hash of the exact arguments and, for an offer,
-   * `offer_id`. `exp` is at most 5 minutes, and never after the hold of the offer it approves.
+   * `offer_id`. `exp` is at most 5 minutes, and never after the hold of the offer it approves. v9: issued
+   * with the ask, honoured once the person approves; single use.
    */
-  private mintProof(c: Confirmation) {
-    const exp = Math.floor(Math.min(Date.now() + PROOF_TTL_S * 1000, c.offerId ? Date.parse(this.offers.get(c.offerId)!.hold_until) : Infinity) / 1000);
+  private mintProof(c: { id: string; sub: string; jkt: string; action: string; argsHash: string; offerId?: string; holdUntil?: number }) {
+    const exp = Math.floor(Math.min(Date.now() + PROOF_TTL_S * 1000, c.holdUntil ?? Infinity) / 1000);
     return new SignJWT({ cnf: { jkt: c.jkt }, action: c.action, args_sha256: c.argsHash, confirmation_id: c.id, ...(c.offerId ? { offer_id: c.offerId } : {}) })
       .setProtectedHeader({ alg: "EdDSA", typ: PROOF_TYP })
       .setIssuer(this.opts.policy.site.origin)
@@ -1169,63 +1454,72 @@ export class Gateway {
   private consumeProof(jti: string, reqKey: string, confirmationId: string) {
     this.usedProofs.add(jti); // single use
     const c = this.confirmations.get(confirmationId);
-    if (c) c.used = true;
+    if (c) {
+      c.used = true;
+      this.usedProofs.add(c.proofJti); // the ask's proof too, when the pick had its own
+    }
     this.openConfirmation.delete(reqKey);
     this.reservations.delete(confirmationId); // the held spend becomes real spend
   }
 
-  /** GET confirmation.status: signed GETs; only the key that asked may read it (SPEC §5.2). */
-  statusHandler() {
-    return async (req: Request, res: Response) => {
-      try {
-        const caller = await this.authenticate(req);
-        const c = this.confirmations.get(String(req.params.id));
-        if (!c || c.jkt !== caller.jkt || (caller.principal && caller.principal.sub !== c.sub)) {
-          res.status(404).json({ error: "not_found" });
-          return;
-        }
-        await this.refresh(c);
-        // SPEC §5.2: for a card with choices, `offer_id` says which offer the person picked.
-        res.json({ id: c.id, status: c.status, expires: new Date(c.expires).toISOString(), ...(c.proof ? { proof: c.proof } : {}), ...(c.proof && c.offerId ? { offer_id: c.offerId } : {}) });
-      } catch (err) {
-        if (err instanceof Refusal) err.send(res);
-        else res.status(500).json({ error: String(err) });
-      }
-    };
+  /**
+   * SPEC §5.2 (v9): the agent no longer needs this confirmation: an MRTR retry whose answer is `decline` or
+   * `cancel`, or `_meta` `cancel: true`, with the proof. It ends as `cancelled`: its held spend is released at
+   * once (§4.3), its proof stops working, the card is withdrawn from the person's AS app if it was pushed
+   * there (§5.5), and the next matching call starts a new confirmation. Returns the answer, a refusal.
+   */
+  private async cancelConfirmation(proof: string, p: Principal, caller: Signed, action: string): Promise<Refusal> {
+    let id: string;
+    try {
+      const { payload } = await jwtVerify(proof, this.proofKey.publicKey, { issuer: this.opts.policy.site.origin, audience: this.opts.policy.connect.mcp, typ: PROOF_TYP });
+      if (payload.sub !== p.sub || (payload.cnf as { jkt?: string } | undefined)?.jkt !== caller.jkt) throw new Error("not this person's and key's");
+      id = String(payload.confirmation_id);
+    } catch (err) {
+      return new Refusal("confirmation_mismatch", `cannot cancel: the proof is not valid (${(err as Error).message})`, { action });
+    }
+    const c = this.confirmations.get(id)!;
+    await this.refresh(c);
+    if (c.used || (c.status !== "pending" && c.status !== "approved" && c.status !== "cancelled")) {
+      return new Refusal("confirmation_mismatch", `cannot cancel: the confirmation is ${c.used ? "used" : c.status}`, { action, confirmation: { id: c.id, status: c.used ? "used" : c.status } });
+    }
+    const wasPending = c.status === "pending";
+    c.status = "cancelled";
+    this.reservations.delete(c.id);
+    for (const [k, cid] of this.openConfirmation) if (cid === c.id) this.openConfirmation.delete(k);
+    c.settle();
+    // SPEC §5.5: withdraw the card from the person's app. Whatever the AS says (or if it can't), the
+    // confirmation stays cancelled here: an approval that arrives later is never honoured.
+    const withdrawn = wasPending && c.authReqId ? await (this.issuers.get(c.iss)?.cancelConfirmation?.(c.authReqId) ?? Promise.resolve(false)).catch(() => false) : false;
+    return new Refusal("confirmation_cancelled", "cancelled by the agent; nothing was done", { action, confirmation: { id: c.id, status: c.status, withdrawn } });
   }
 
+  // --- SPEC §5.1 (v9) the site's approval page ------------------------------------------------------
+
   /**
-   * SPEC §5.2: DELETE status_url (signed, the key that asked): the agent no longer needs this confirmation.
-   * It ends as `cancelled`: its held spend is released at once (§4.3), its proof (if any) stops working,
-   * and the next matching call starts a new confirmation.
+   * GET /approve/{id}: the page the URL-mode elicitation opens. The person must be signed in at the site
+   * (the demo's stand-in: an `x-demo-person` header for the session), and SEP-1036 requires that it be the
+   * same person the request is for: anyone else gets 403. A cancelled confirmation answers 410 and says so.
+   * POST /approve/{id} `{ approve, offer_id? }` records the answer. Either way the page shows the outcome
+   * the site decided (v9: also when the agent cancelled before the person answered).
    */
-  cancelHandler() {
+  approvalPage() {
     return async (req: Request, res: Response) => {
-      try {
-        const caller = await this.authenticate(req);
-        const c = this.confirmations.get(String(req.params.id));
-        if (!c || c.jkt !== caller.jkt || (caller.principal && caller.principal.sub !== c.sub)) {
-          res.status(404).json({ error: "not_found" });
-          return;
-        }
-        await this.refresh(c);
-        if (c.used || (c.status !== "pending" && c.status !== "approved" && c.status !== "cancelled")) {
-          res.status(409).json({ id: c.id, status: c.used ? "used" : c.status, error: "not_open" });
-          return;
-        }
-        const wasPending = c.status === "pending";
-        c.status = "cancelled";
-        c.proof = undefined;
-        this.reservations.delete(c.id);
-        for (const [k, id] of this.openConfirmation) if (id === c.id) this.openConfirmation.delete(k);
-        // SPEC §5.5 (v8): withdraw the card from the person's app. Whatever the AS says (or if it can't),
-        // the confirmation stays cancelled here: an approval that arrives later is never turned into a proof.
-        const withdrawn = wasPending ? await (this.issuers.get(c.iss)?.cancelConfirmation?.(c.authReqId) ?? Promise.resolve(false)).catch(() => false) : false;
-        res.json({ id: c.id, status: c.status, withdrawn });
-      } catch (err) {
-        if (err instanceof Refusal) err.send(res);
-        else res.status(500).json({ error: String(err) });
+      const c = this.confirmations.get(String(req.params.id));
+      const person = req.get("x-demo-person");
+      if (!c) return void res.status(404).json({ error: "not_found" });
+      if (!person) return void res.status(401).json({ error: "sign_in", detail: `Sign in with ${this.opts.policy.site.name} (or your own account provider) to review this request.` });
+      if (person !== c.sub) return void res.status(403).json({ error: "wrong_person", detail: "This request is for someone else. Sign in as the person it is for." });
+      await this.refresh(c);
+      if (c.status === "cancelled") return void res.status(410).json({ id: c.id, status: c.status, outcome: "Cancelled by the agent. Nothing was done, and nothing here can approve it." });
+      if (req.method === "POST") {
+        if (c.status !== "pending") return void res.status(409).json({ id: c.id, status: c.status, outcome: `Already ${c.status}.` });
+        const body = (req.body ?? {}) as { approve?: boolean; offer_id?: string };
+        await this.record(c, body.approve === true || typeof body.offer_id === "string", body.offer_id);
+        // SPEC §5.5: if the card was also pushed to their AS app, take it off.
+        if (c.authReqId) await this.issuers.get(c.iss)?.cancelConfirmation?.(c.authReqId).catch(() => false);
+        return void res.json({ id: c.id, status: c.status as string, ...(c.offerId ? { offer_id: c.offerId } : {}), outcome: (c.status as string) === "approved" ? "Approved. Go back to your agent: it continues on its own." : "Declined. Nothing will be done." });
       }
+      res.json({ id: c.id, status: c.status, expires: new Date(c.expires).toISOString(), request: c.request });
     };
   }
 
@@ -1239,13 +1533,12 @@ export class Gateway {
   async grantActive(g: GrantSeen): Promise<{ active: boolean; why?: string; events?: Record<string, EventSubscription> }> {
     if (this.revoked.has(g.grantId)) return { active: false, why: "grant revoked here" };
     const iss = this.issuers.get(g.iss);
-    const st = iss ? await iss.grantStatus(g.grantId, this.opts.policy.connect.mcp) : { active: false };
+    const st: GrantStatusAnswer = iss ? await iss.grantStatus(g.grantId, this.opts.policy.connect.mcp) : { active: false };
     if (!st.active) return { active: false, why: "the authorization server says the grant is not active" };
     if (st.sub !== g.sub || st.act?.sub !== g.agent || st.cnf?.jkt !== g.jkt) return { active: false, why: "the grant status names a different person, agent or key" };
     // SPEC §7: what the grant allows now (the person may have changed it at their AS since the last token).
     // Deliveries always ask afresh (v8); the answer is the newest this site has, so calls may reuse it.
-    const answer: GrantAnswer = { source: "grant_status", at: tokenClock.now(), ...detailsOf(st.authorization_details) };
-    this.grantAnswers.set(g.grantId, answer);
+    const answer = this.keepAnswer(g.grantId, st);
     return { active: true, events: answer.events };
   }
 
@@ -1280,6 +1573,7 @@ export class Gateway {
         }
         this.revoked.add(p.grantId);
         await this.issuers.get(p.iss)!.revoke(p.token);
+        await this.opts.onRevoke?.(p.grantId); // SPEC §11.1: the grant's event subscriptions end too
         res.json({ revoked: { grant_id: p.grantId, sub: p.sub }, forwarded_to: p.iss });
       } catch (err) {
         if (err instanceof Refusal) err.send(res);
@@ -1287,6 +1581,39 @@ export class Gateway {
       }
     };
   }
+}
+
+/** SPEC §5.1 (v9): a confirmation as the agent is told it. */
+export interface PublicConfirmation {
+  id: string;
+  url: string;
+  expires: string;
+  display: DisplayCard;
+  /** Set when the card was also pushed to the person's AS app (CIBA). */
+  pushed_to?: string;
+  proof: string;
+}
+
+/** SPEC §7 (v9): an answer narrows the token's limits: the lower of the two where they can be compared. */
+function narrowLimits(token: Record<string, Limit>, answer: Record<string, Limit>): Record<string, Limit> {
+  const out: Record<string, Limit> = { ...token };
+  for (const [action, l] of Object.entries(answer)) {
+    const t = token[action];
+    out[action] = !t || (t.currency === l.currency && t.per === l.per && l.amount < t.amount) || t.currency !== l.currency || t.per !== l.per ? l : t;
+  }
+  return out;
+}
+
+/** SPEC §7 (v9): event types both allow; an auto_accept rule only where both have one (the answer's). */
+function narrowEvents(token: Record<string, EventSubscription>, answer: Record<string, EventSubscription>): Record<string, EventSubscription> {
+  const out: Record<string, EventSubscription> = {};
+  for (const [type, e] of Object.entries(answer)) {
+    const t = token[type];
+    if (!t) continue;
+    const rules = Object.fromEntries(Object.entries(e.auto_accept ?? {}).filter(([a]) => t.auto_accept?.[a]));
+    out[type] = Object.keys(rules).length ? { auto_accept: rules } : {};
+  }
+  return out;
 }
 
 /** The `agent-policy` entries of `authorization_details`, merged. */

@@ -1,26 +1,23 @@
-// SPEC §11: site-initiated events and offers.
+// SPEC §11 (v9): site-initiated events and offers, delivered through the MCP Events extension (SEP-3415,
+// `io.modelcontextprotocol/events`), with the official SDK's implementation (experimental in 2.6).
 //
-// Site side (`EventOutbox`): sign each event with the SITE's own key (published at the site's
-// /.well-known/http-message-signatures-directory) under the §11.3 profile, and POST it to the grant's
-// private inbox (from the token's `authorization_details.events[type].inbox`). At least once: retry with
-// exponential backoff until a 2xx or the event's `expires`. 410 Gone means the inbox is closed: stop.
+// Site side (`createSiteEvents`): one emit-only event type per `events` entry in agent-policy.json, served
+// by webhook only. The subscription's principal is the grant (`grant_id`), so a person's grant has its own
+// subscriptions, one per event type (the extension keys a subscription by principal, URL, name and
+// arguments). An event is emitted for one grant and `match` sends it only to that grant's subscriptions.
+// The SDK verifies each webhook endpoint with a challenge, signs every POST (Standard Webhooks HMAC with the
+// secret the agent chose), retries, and sends signed `gap` and `terminated` control bodies.
 //
-// Agent side (`verifyEvent`): check that signature against the directory of the origin the agent holds the
-// grant with (never one named by the event), before reading anything in the body.
+// What stays Agent Policy's: the event body (`SiteEvent`: binding offers with `hold_until` and `facts`),
+// the rule that the site checks the grant before every event, and that revoking the grant ends its
+// subscriptions (`terminated`, Forbidden). A 410 from the receiver ends the subscription too (v9: the
+// Events extension only stops that one delivery).
+//
+// Agent side: `verifyWebhookRequest` from the SDK client (in agent.ts).
 import { randomUUID } from "node:crypto";
-import { calculateJwkThumbprint, type JWK } from "jose";
-import { createSignature, verifySignature, type RequestDescriptor } from "http-message-sig";
-import { generateNonce, HTTP_MESSAGE_SIGNATURES_DIRECTORY } from "web-bot-auth";
-import { signerFromJWK, verifierFromJWK } from "web-bot-auth/crypto";
-import { contentDigest, type AgentKey } from "./keys.ts";
-import type { OfferFacts } from "./policy.ts";
-
-/** SPEC §3.2 / §11.3 clock skew (kept here as well as in the gateway to avoid an import cycle). */
-const CLOCK_SKEW_S = 30;
-/** SPEC §11.3 event signature profile. */
-export const EVENT_SIGNATURE_TAG = "agent-policy-event";
-export const EVENT_COMPONENTS = ["@method", "@target-uri", "content-digest"];
-export const MAX_EVENT_SIGNATURE_LIFETIME_S = 60;
+import * as z from "zod/v4";
+import { EventsError, EventsExtension, InMemoryWebhookSubscriptionStore, type EmitOnlyEventHandle, type WebhookSender } from "@modelcontextprotocol/server/ext/events";
+import type { AgentPolicy, OfferFacts } from "./policy.ts";
 
 /** SPEC §11.2 offer. `price` is binding; `hold_until` is how long the site keeps the terms. */
 export interface EventOffer {
@@ -33,7 +30,7 @@ export interface EventOffer {
   display: { summary: string };
 }
 
-/** SPEC §11.2 event body. */
+/** SPEC §11.2 event body: the Events extension's `data`. */
 export interface SiteEvent {
   event_id: string;
   type: string;
@@ -50,109 +47,136 @@ export interface SiteEvent {
 export interface DeliveryResult {
   event_id: string;
   delivered: boolean;
-  /** The inbox answered 410 Gone: closed for good (SPEC §11.1). */
+  /** The receiver answered 410 Gone: the site ended the subscription (SPEC §11.1). */
   gone?: boolean;
   attempts: { at: number; status: number | string }[];
 }
 
-export class EventOutbox {
-  constructor(
-    private opts: {
-      key: AgentKey; // the site's event-signing key
-      /** fetch, with the demo's https-operator → localhost mapping. */
-      fetch: typeof fetch;
-      /** First retry delay; doubles each time (SPEC §11.2 "retries with backoff"). */
-      baseDelayMs: number;
-      onAttempt?: (ev: SiteEvent, attempt: number, status: number | string, nextDelayMs?: number) => void;
-    },
-  ) {}
+/** One attempt to POST to an agent's webhook: an event, or a control body (verification, gap, terminated). */
+export interface Attempt {
+  subscriptionId?: string;
+  kind: "event" | "verification" | "gap" | "terminated";
+  event?: SiteEvent;
+  status: number | string;
+  attempt: number;
+  /** When the attempt was made (ms). */
+  at: number;
+}
 
-  newEventId() {
-    return `ev_${randomUUID().slice(0, 8)}`;
-  }
+export interface SiteEventsOptions {
+  policy: AgentPolicy;
+  /** fetch, with the demo's https-operator → localhost mapping. */
+  fetch: typeof fetch;
+  /** The waits between attempts (SEP-3415 suggests 3 to 5 attempts within 10 to 15 minutes). */
+  retryDelaysMs: number[];
+  /** Longest a subscription lives without a refresh. */
+  ttlMs?: number;
+  onAttempt?: (a: Attempt, nextDelayMs?: number) => void;
+}
 
-  newEvent(e: Omit<SiteEvent, "event_id" | "occurred_at"> & { event_id?: string }): SiteEvent {
-    return { event_id: this.newEventId(), occurred_at: new Date().toISOString(), ...e } as SiteEvent;
-  }
+const EventPayload = z.looseObject({
+  event_id: z.string(),
+  type: z.string(),
+  site: z.string(),
+  sub: z.string(),
+  grant_id: z.string(),
+  occurred_at: z.string(),
+  expires: z.string(),
+  summary: z.string(),
+});
 
-  /** POST the event to `inbox` until a 2xx, or until it expires. The same bytes (same event_id) every time. */
-  async deliver(event: SiteEvent, inbox: string): Promise<DeliveryResult> {
-    const body = JSON.stringify(event);
-    const result: DeliveryResult = { event_id: event.event_id, delivered: false, attempts: [] };
-    let delay = this.opts.baseDelayMs;
-    for (let attempt = 1; ; attempt++) {
-      let status: number | string;
-      try {
-        const res = await this.opts.fetch(inbox, { method: "POST", headers: await this.sign(inbox, body), body });
-        status = res.status;
-        await res.arrayBuffer().catch(() => {});
-      } catch (err) {
-        status = `network error (${(err as Error).cause ? ((err as Error).cause as Error).message : (err as Error).message})`;
-      }
-      result.attempts.push({ at: Date.now(), status });
-      const ok = typeof status === "number" && status >= 200 && status < 300;
-      if (status === 410) result.gone = true;
-      const giveUp = status === 410 || Date.now() + delay > Date.parse(event.expires);
-      this.opts.onAttempt?.(event, attempt, status, ok || giveUp ? undefined : delay);
-      if (ok) {
-        result.delivered = true;
-        return result;
-      }
-      if (giveUp) return result;
-      await new Promise((r) => setTimeout(r, delay));
-      delay *= 2;
+export function createSiteEvents(opts: SiteEventsOptions) {
+  const store = new InMemoryWebhookSubscriptionStore();
+  /** subscription id -> grant and type, while it lives. */
+  const subscriptions = new Map<string, { grantId: string; type: string }>();
+  const attempts = new Map<string, number>(); // webhook-id -> attempts so far
+  const log: Attempt[] = [];
+
+  const sender: WebhookSender = async (r) => {
+    const body = JSON.parse(r.body) as Record<string, any>;
+    const subscriptionId = r.headers["x-mcp-subscription-id"] ?? r.headers["X-MCP-Subscription-Id"];
+    const webhookId = r.headers["webhook-id"];
+    const n = (attempts.get(webhookId) ?? 0) + 1;
+    attempts.set(webhookId, n);
+    const kind: Attempt["kind"] = body.type === "verification" || body.type === "gap" || body.type === "terminated" ? body.type : "event";
+    const a: Attempt = { subscriptionId, kind, event: kind === "event" ? (body.data as SiteEvent) : undefined, status: 0, attempt: n, at: Date.now() };
+    let out: Awaited<ReturnType<WebhookSender>>;
+    try {
+      const res = await opts.fetch(r.url, { method: "POST", headers: r.headers, body: r.body, signal: r.signal });
+      a.status = res.status;
+      out = { status: res.status, body: await res.text() };
+    } catch (err) {
+      const e = err as Error & { cause?: Error };
+      a.status = `network error (${e.cause?.message ?? e.message})`;
+      out = { error: "connection_refused" };
     }
-  }
+    log.push(a);
+    const ok = typeof a.status === "number" && a.status >= 200 && a.status < 300;
+    const next = ok || a.status === 410 || a.status === 413 ? undefined : opts.retryDelaysMs[n - 1];
+    opts.onAttempt?.(a, next);
+    // SPEC §11.1 (v9): a 410 from an Agent Policy receiver means the agent has closed it: end the subscription.
+    if (a.status === 410 && subscriptionId) {
+      await store.delete(subscriptionId);
+      subscriptions.delete(subscriptionId);
+    }
+    return out;
+  };
 
-  /** A fresh signature per attempt (new nonce, new created), over the same body. */
-  private async sign(url: string, body: string): Promise<Headers> {
-    const headers = new Headers({ "content-type": "application/json", "content-digest": contentDigest(body) });
-    const created = Math.floor(Date.now() / 1000);
-    const sig = await createSignature(new Request(url, { method: "POST", headers }), {
-      label: "sig1",
-      components: EVENT_COMPONENTS,
-      parameters: { created, expires: created + MAX_EVENT_SIGNATURE_LIFETIME_S, nonce: generateNonce(), keyid: this.opts.key.jkt, alg: "ed25519", tag: EVENT_SIGNATURE_TAG },
-      signer: await signerFromJWK(this.opts.key.privateJwk as any),
-    });
-    headers.set("signature", sig.signature);
-    headers.set("signature-input", sig.signatureInput);
-    return headers;
-  }
-}
-
-/**
- * Agent side: verify the site's signature on an incoming event (SPEC §11.3). `siteOrigin` is the origin the
- * agent holds the grant with; the key always comes from its directory. Throws if it does not check out.
- */
-export async function verifyEvent(
-  request: RequestDescriptor,
-  rawBody: Uint8Array,
-  siteOrigin: string,
-  fetchDirectory: (url: string) => Promise<{ keys: JWK[] }>,
-  nonces: Map<string, number>,
-): Promise<void> {
-  const digest = request.fields.find((f) => f.name.toLowerCase() === "content-digest")?.value;
-  if (!digest || digest !== contentDigest(rawBody)) throw new Error("Content-Digest missing or does not match the body");
-  const v = await verifySignature(request, {
-    policy: {
-      algorithms: ["ed25519"],
-      requiredComponents: EVENT_COMPONENTS,
-      requiredParameters: ["created", "expires", "nonce", "keyid", "tag"],
-      clockSkew: CLOCK_SKEW_S,
-    },
-    resolveVerifier: async (c) => {
-      if (c.parameters.tag !== EVENT_SIGNATURE_TAG) throw new Error(`tag must be ${EVENT_SIGNATURE_TAG}`);
-      const dir = await fetchDirectory(new URL(HTTP_MESSAGE_SIGNATURES_DIRECTORY, siteOrigin).href);
-      for (const key of dir.keys) if ((await calculateJwkThumbprint(key, "sha256")) === c.parameters.keyid) return verifierFromJWK(key as any);
-      throw new Error(`key ${c.parameters.keyid} is not in ${siteOrigin}'s key directory`);
-    },
+  const extension = new EventsExtension({
+    webhookTtlMs: opts.ttlMs ?? 24 * 3_600_000,
+    webhookSender: sender,
+    webhookStore: store,
+    webhookRetryDelaysMs: opts.retryDelaysMs,
+    // SPEC §11.1: events are per grant. The gateway puts the verified grant_id in authInfo.
+    getPrincipal: (ctx) => (ctx.http?.authInfo?.extra?.grant_id as string | undefined) ?? null,
+    onerror: () => {},
   });
-  if (Number(v.parameters.expires) - Number(v.parameters.created) > MAX_EVENT_SIGNATURE_LIFETIME_S) {
-    throw new Error(`event signature expires more than ${MAX_EVENT_SIGNATURE_LIFETIME_S} s after created`);
+
+  const handles = new Map<string, EmitOnlyEventHandle<Record<string, unknown>>>();
+  for (const [type, e] of Object.entries(opts.policy.events)) {
+    handles.set(
+      type,
+      extension.registerEvent(type, {
+        emitOnly: true,
+        replay: false, // an event is for one grant, now; nothing to replay to a later subscriber
+        delivery: { poll: false, push: false }, // SPEC §11.1 (v9): webhook only; see the gap list in SPEC §11.6
+        description: e.description,
+        payloadSchema: EventPayload,
+        match: (ctx, ev) => ctx.principal === ev.data.grant_id,
+        onSubscribe: (ctx) => void subscriptions.set(ctx.subscriptionId, { grantId: ctx.principal!, type }),
+        onUnsubscribe: (ctx) => void subscriptions.delete(ctx.subscriptionId),
+      }) as EmitOnlyEventHandle<Record<string, unknown>>,
+    );
   }
-  const nonce = String(v.parameters.nonce);
-  const now = Date.now();
-  for (const [n, exp] of nonces) if (exp < now) nonces.delete(n);
-  if (nonces.has(nonce)) throw new Error("replayed event delivery: nonce already seen");
-  nonces.set(nonce, (Number(v.parameters.expires) + CLOCK_SKEW_S) * 1000);
+
+  /** The live subscriptions of a grant, by event type. */
+  const ofGrant = (grantId: string) => [...subscriptions].filter(([, s]) => s.grantId === grantId).map(([id, s]) => ({ id, ...s }));
+
+  return {
+    extension,
+    subscriptions,
+    ofGrant,
+    log,
+    newEvent(e: Omit<SiteEvent, "event_id" | "occurred_at"> & { event_id?: string }): SiteEvent {
+      return { event_id: `ev_${randomUUID().slice(0, 8)}`, occurred_at: new Date().toISOString(), ...e } as SiteEvent;
+    },
+    /** Emit one event for its grant, wait until the SDK has delivered it (or given up), and say what happened. */
+    async deliver(event: SiteEvent): Promise<DeliveryResult> {
+      const from = log.length;
+      await handles.get(event.type)!.emit({ eventId: event.event_id, data: event });
+      await extension.settled();
+      const mine = log.slice(from).filter((a) => a.kind === "event" && a.event?.event_id === event.event_id);
+      const delivered = mine.some((a) => typeof a.status === "number" && a.status >= 200 && a.status < 300);
+      return { event_id: event.event_id, delivered, gone: mine.some((a) => a.status === 410), attempts: mine.map((a) => ({ at: a.at, status: a.status })) };
+    },
+    /** SPEC §11.1: the grant was revoked: end each of its subscriptions with a signed `terminated` (Forbidden). */
+    async terminate(grantId: string, why: string) {
+      const ended = ofGrant(grantId);
+      for (const s of ended) await handles.get(s.type)!.terminate(new EventsError("forbidden", why), { subscriptionId: s.id }).catch(() => {});
+      await extension.settled();
+      for (const s of ended) subscriptions.delete(s.id);
+      return ended;
+    },
+  };
 }
+export type SiteEvents = ReturnType<typeof createSiteEvents>;
