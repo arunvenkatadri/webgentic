@@ -2,6 +2,8 @@
 
 *An open standard for what AI agents may do on a website, and for whom.*
 
+**2026-12-26: open question added.** [OPEN-QUESTIONS.md](OPEN-QUESTIONS.md) Q21 records the overlap with the proposed MCP Actionable Denials extension (an open pull request, `modelcontextprotocol/ext-auth#43`, read at `a98ec7c`) and asks whether our refusals should travel in its envelope. No rule changed: SPEC.md is still v11, `agent-policy/0.12`, and the demo and tests are unchanged.
+
 **2026-12-25: renamed.** The project, formerly "Agent Policy" (and the repository, formerly `webgentic`), is now called Allenwrench. No technical change: SPEC.md is still v11, `agent-policy/0.12`, and every wire name (`/.well-known/agent-policy.json`, the `Agent-Policy-*` headers, `agent_policy_refusal`, the `agent-policy` authorization_details type, the JWT `typ`, the extension identifier) is unchanged.
 
 ## Errata to v11 (2026-12-25)

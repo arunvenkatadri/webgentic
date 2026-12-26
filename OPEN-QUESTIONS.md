@@ -242,3 +242,94 @@ authorization_details types) can't be explained away.
 
 *Leaning:* keep the wire names for review, check the well-known and authorization_details registries for
 a real collision, and decide together with Q19's identifier, so that the wire changes at most once.
+
+### Q21. Should our refusals travel in the Actionable Denials envelope?
+
+[Actionable Denials](https://github.com/modelcontextprotocol/ext-auth/pull/43) is a proposed MCP
+extension, `io.modelcontextprotocol/actionable-denials`, for the same job as our refusal body (SPEC §6):
+telling the client why a call was refused and what it can do next. It is an open pull request for an
+Experimental extension in `modelcontextprotocol/ext-auth`, not merged; it grew out of SEP-2643 and
+SEP-2848, which are both still draft pull requests. What follows is from
+`specification/experimental/actionable-denials.mdx` and `deferred-calls.mdx`, read on 2026-12-26 at the
+pull request's head commit `a98ec7c` (2026-12-21). It may change.
+
+What it defines: one envelope under the `_meta` key `io.modelcontextprotocol/actionable-denials`, with
+`reason` (one value, `insufficient_authorization`), `remediation` (`available`, `unavailable` or
+`undisclosed`), an optional `authorizationContextId` that the client echoes on retry, and
+`remediationHints` of type `url`, `task` or `authorization_remediation`. "A JSON-RPC error that expresses
+an authorization denial MUST use the error code `-31403`." It "applies to protocol revision 2026-07-28",
+on every transport.
+
+Where it overlaps:
+
+- **The ask.** Its "Returned Remediation at a URL" is "an `InputRequiredResult` whose `inputRequests` carry
+  a URL-mode elicitation, with the envelope in its `_meta`", and with a `url` hint. Our 2026-07-28 ask
+  (SPEC §5.1) has the same shape, with our `agent_policy_refusal` body under our own `_meta` key and the
+  proof as `requestState` (§5.4). Its two extra rules already hold for us: the result carries only the
+  remedy's elicitation, and every `InputRequiredResult` for the call carries the denial until the person
+  answers (§5.3).
+- **Who approves.** "A server MUST NOT offer a remedy at a URL in place of a decision that policy requires
+  from someone other than the requester." In Allenwrench the person who approves is the token's `sub`, the
+  person the agent acts for, and the agent is `act.sub` (SPEC §3.3), so our confirmation is a remedy at a
+  URL and this rule fits. Its examples of such a remedy include "confirming with a passkey", which is what
+  our page does, and Deferred Calls requires what §5.1 already does: the server "MUST establish that the
+  user who completes the interaction is the principal" of the call.
+- **The binding.** Deferred Calls binds a call waiting on a remedy to "the effective arguments", the tool,
+  the objects it acts on, the caller (subject, client and delegation chain) and its delegated authority,
+  all held by the server: "The client carries only the server-generated `taskId`. The server MUST NOT
+  require the client to read, store, or forward any authorization artifact." Our proof (SPEC §5.4) binds
+  the approval to the agent key, the action and the exact arguments, and is held by the client for the
+  retry, which the agent can check too. The returned form, which is ours, allows state on the client: it
+  "travels with the response that expressed the denial, such as `requestState`".
+- **A wider grant.** Its `authorization_remediation` hint carries RFC 9396 `authorization_details` "built
+  from the failed request", for a new credential. Our refusals carry nothing like it: `action_not_allowed`
+  and `over_limit` say whether the token is out of date (`token_out_of_date`, SPEC §6), and the agent
+  refreshes from the same grant (§3.4, §7.2); a wider grant is something the person sets at their AS.
+  `authorization` (the RFC 9728 metadata URL) is the only pointer we give.
+
+What it doesn't cover: the policy file (§1), spending limits and held spend (§4.3; its only amount is an
+example of a grant with a ceiling), binding the token to the agent's key (§3.3; it mentions RFC 9421, but
+only as a way for a client to check that a denial came from the server), the 2025-11-25 `-32042` ask, the
+in-band refusal with a card pushed by CIBA (§5.5), and anything the site sends first (§11; Deferred Calls
+uses `notifications/tasks` about a call the client made). It does add one thing we have no form for:
+deferring the call to a task that the server runs once the remedy is complete.
+
+Three places where our reasons don't map cleanly:
+
+- A CIBA ask (§5.5) is the person's own approval, made away from the client. It is not a URL remedy, and
+  "approval" there means someone other than the requester. The nearest value is `undisclosed`, under
+  which the client "MUST NOT retry the request unchanged until it learns that the remediation is
+  complete", but the retry is how our agent learns it (§5.3).
+- `confirmation_denied` would be `unavailable` ("MUST NOT retry the request unchanged"), while for us the
+  call after it starts a new confirmation (§5.3).
+- Our JSON-RPC errors use `-32010` (§6), and denials there use `-31403`.
+
+*Options.*
+
+- **(a) Carry our refusal inside their envelope**, keeping only our reason codes, the `display` card,
+  `retry_after` and the proof under our own key. §5.1's 2026-07-28 row would add the envelope with a `url`
+  hint beside `agent_policy_refusal`; the 2025-11-25 and in-band rows wouldn't change, since the extension
+  doesn't apply to 2025-11-25. §6 would add a column mapping each reason to a `remediation` value, put the
+  envelope in the `_meta` of every in-band tool result, and move JSON-RPC errors from `-32010` to
+  `-31403`. Clients that know only Actionable Denials would learn whether to retry; ours would lose
+  nothing.
+- **(b) Propose our reason codes there as hint types**, so that more of §6 lives in their extension.
+  Most of our reasons are not remedies (`over_limit`, `members_only`, `agent_revoked`); the ones that are
+  would be candidates: a push to the person's phone, a refresh of the same grant, and a retry-after.
+  §5.1 would change as in (a), and §6 would keep only what they did not take. It depends on their
+  authors, and the wire would change twice.
+- **(c) Keep our own format and map between them.** §5.1 and §6 stay as they are on the wire, and SPEC
+  gains an informative table from each reason to the envelope a gateway would send; a site that also
+  declares Actionable Denials MAY add the envelope.
+
+*Why open:* the extension is unmerged and Experimental, and v11 is frozen. Its handling of an approval by
+the requester away from the client, and of a denial that a new ask can follow, decides how well (a)
+fits.
+
+*Leaning:* (c) for review, then (a) if the extension is merged, since the envelope is added beside our
+body, not in place of it. Raise the CIBA case and the `confirmation_denied` case with its authors. This
+touches Q2 (none of its hints says when to retry; deferred tasks have `pollIntervalMs`), Q3 (it doesn't
+apply to 2025-11-25), Q7 (a deferred call would let a stock client that declares Tasks follow a task
+instead of making the identical retry), Q14 (the CIBA path is the one that doesn't map), Q19 (ext-auth,
+where its authors work, is one more place the proposal could go) and Q20 (any change to the wire should be made once,
+with the identifiers).
