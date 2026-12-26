@@ -294,14 +294,24 @@ in-band refusal with a card pushed by CIBA (§5.5), and anything the site sends 
 uses `notifications/tasks` about a call the client made). It does add one thing we have no form for:
 deferring the call to a task that the server runs once the remedy is complete.
 
-Three places where our reasons don't map cleanly:
+Three places where the mapping isn't settled. The owner raised the first two with the authors on
+2026-12-26 ([comment](https://github.com/modelcontextprotocol/ext-auth/pull/43#issuecomment-8102238598)).
 
 - A CIBA ask (§5.5) is the person's own approval, made away from the client. It is not a URL remedy, and
   "approval" there means someone other than the requester. The nearest value is `undisclosed`, under
   which the client "MUST NOT retry the request unchanged until it learns that the remediation is
-  complete", but the retry is how our agent learns it (§5.3).
-- `confirmation_denied` would be `unavailable` ("MUST NOT retry the request unchanged"), while for us the
-  call after it starts a new confirmation (§5.3).
+  complete", but the retry is how our agent learns it (§5.3). The returned form comes close: an
+  `InputRequiredResult` with the envelope "can omit `inputRequests` and carry only `requestState`, for
+  example to ask the client to retry while an interaction that the user accepted is incomplete". But it
+  gives no retry interval, and its only hint for that result is `url`, which a pushed card has none of.
+- After the person says no (`confirmation_denied`), the returned form is silent: it says only that the
+  result that ends the request "carries the envelope only if it is itself a denial", not which
+  `remediation` value. Deferred Calls lists "Input declined, or impossible to collect" among "Other
+  denials, all with `undisclosed`". Our rule, that the next call starts a new confirmation (§5.3), fits
+  `undisclosed` together with "A fresh user instruction or independently triggered application action can
+  initiate a new call with the same arguments", not `unavailable` ("MUST NOT retry the request
+  unchanged"). What doesn't fit is the wording of `undisclosed`, which describes a remedy still in
+  progress; after a no, nothing is.
 - Our JSON-RPC errors use `-32010` (§6), and denials there use `-31403`.
 
 *Options.*
@@ -327,9 +337,9 @@ the requester away from the client, and of a denial that a new ask can follow, d
 fits.
 
 *Leaning:* (c) for review, then (a) if the extension is merged, since the envelope is added beside our
-body, not in place of it. Raise the CIBA case and the `confirmation_denied` case with its authors. This
+body, not in place of it. Settle the CIBA case and the `confirmation_denied` case with its authors (raised 2026-12-26). This
 touches Q2 (none of its hints says when to retry; deferred tasks have `pollIntervalMs`), Q3 (it doesn't
 apply to 2025-11-25), Q7 (a deferred call would let a stock client that declares Tasks follow a task
 instead of making the identical retry), Q14 (the CIBA path is the one that doesn't map), Q19 (ext-auth,
-where its authors work, is one more place the proposal could go) and Q20 (any change to the wire should be made once,
-with the identifiers).
+where its authors work, is one more place the proposal could go) and Q20 (any change to the wire should
+be made once, with the identifiers).

@@ -2,6 +2,8 @@
 
 *An open standard for what AI agents may do on a website, and for whom.*
 
+**2026-12-26: errata to Q21.** Q21 said `confirmation_denied` would map to Actionable Denials' `unavailable`. The proposal doesn't say that: its returned form gives no `remediation` value after a decline, and Deferred Calls lists declined input under `undisclosed`. Our rule (the next call starts a new confirmation, SPEC §5.3) fits `undisclosed` with its "fresh user instruction" sentence. Q21 now says so, adds what the returned form offers for the pushed-card (CIBA) case, and links the owner's comment raising both with the authors. No rule changed: SPEC.md is still v11, `agent-policy/0.12`.
+
 **2026-12-26: open question added.** [OPEN-QUESTIONS.md](OPEN-QUESTIONS.md) Q21 records the overlap with the proposed MCP Actionable Denials extension (an open pull request, `modelcontextprotocol/ext-auth#43`, read at `a98ec7c`) and asks whether our refusals should travel in its envelope. No rule changed: SPEC.md is still v11, `agent-policy/0.12`, and the demo and tests are unchanged.
 
 **2026-12-25: renamed.** The project, formerly "Agent Policy" (and the repository, formerly `webgentic`), is now called Allenwrench. No technical change: SPEC.md is still v11, `agent-policy/0.12`, and every wire name (`/.well-known/agent-policy.json`, the `Agent-Policy-*` headers, `agent_policy_refusal`, the `agent-policy` authorization_details type, the JWT `typ`, the extension identifier) is unchanged.
